@@ -6,6 +6,12 @@
 #include "TinyTTS/Ops.h"
 #include "TinyTTS/WeightStore.h"
 
+// -O3 even in -Os sketch builds, like Ops.h; restored at the end of the file.
+#pragma GCC push_options
+#ifndef TINYTTS_SMALL_CODE
+#pragma GCC optimize("O3")
+#endif
+
 namespace tinytts {
 
 /**
@@ -54,13 +60,23 @@ class Attention {
     {
       TINYTTS_PROFILE_SCOPE(kAttentionScores);
       Mat scores(t_len, t_len);
-      for (int head = 0; head < n_heads_; head++) {
 #ifdef TINYTTS_FIXED_POINT
-        headFixed(q, key, v, head, scores, merged);
+      for (int head = 0; head < n_heads_; head++) headFixed(q, key, v, head, scores, merged);
 #else
-        headFloat(q, key, v, head, scores, merged);
+      // Rows are independent: split them across the cores (each writes its
+      // own rows of scores and merged).
+      long macs = 2L * n_heads_ * t_len * t_len * k_channels_;
+      int parts = macs >= ops::kMinSplitMacs ? ops::sharedSplitter().numWorkers() : 1;
+      if (parts > t_len) parts = t_len > 0 ? t_len : 1;
+      auto rows = [&](int p0, int p1, int) {
+        int i0 = (int)((long)t_len * p0 / parts), i1 = (int)((long)t_len * p1 / parts);
+        for (int head = 0; head < n_heads_; head++) headFloat(q, key, v, head, i0, i1, scores, merged);
+      };
+      if (parts > 1)
+        ops::sharedSplitter().run(parts, rows);
+      else
+        rows(0, 1, 0);
 #endif
-      }
     }
 
     return ops::linear(merged, conv_o_, bias_o_);
@@ -75,40 +91,75 @@ class Attention {
   // |j - i| <= window_size_ for them - the same result as looping over all
   // 2T-1 offsets, at a fraction of the work for long inputs.
 
-  /// One head in float: scores = softmax((q.k + q.rel_k) / sqrt(k)),
-  /// merged = scores.v + scores.rel_v.
-  TINYTTS_HOT void headFloat(const Mat& q, const Mat& key, const Mat& v, int head, Mat& scores,
+  /// One head in float for query rows [i0, i1): scores = softmax((q.k +
+  /// q.rel_k) / sqrt(k)), merged = scores.v + scores.rel_v. Register-blocked
+  /// like conv1d()'s kernel: four key rows per pass for the scores (four
+  /// independent sums, so the adds don't wait on each other), and eight
+  /// value channels held in registers while summing over the rows of v.
+  TINYTTS_HOT void headFloat(const Mat& q, const Mat& key, const Mat& v, int head, int i0, int i1, Mat& scores,
                              Mat& merged) const {
     int t_len = q.rows(), k = k_channels_, off = head * k, w = window_size_;
     float scale = 1.0f / std::sqrt((float)k);
-    for (int i = 0; i < t_len; i++) {
+    for (int i = i0; i < i1; i++) {
       const float* qi = q.row(i) + off;
       float* si = scores.row(i);
-      for (int j = 0; j < t_len; j++) {
-        const float* kj = key.row(j) + off;
-        float acc = 0.0f;
-        for (int ch = 0; ch < k; ch++) acc += qi[ch] * kj[ch];
-        int d = j - i;
-        if (d >= -w && d <= w) {
-          const float* rk = emb_rel_k_.row(d + w);
-          for (int ch = 0; ch < k; ch++) acc += qi[ch] * rk[ch];
+      int j = 0;
+      for (; j + 4 <= t_len; j += 4) {
+        const float* k0 = key.row(j) + off;
+        const float* k1 = key.row(j + 1) + off;
+        const float* k2 = key.row(j + 2) + off;
+        const float* k3 = key.row(j + 3) + off;
+        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+        for (int ch = 0; ch < k; ch++) {
+          float qv = qi[ch];
+          a0 += qv * k0[ch];
+          a1 += qv * k1[ch];
+          a2 += qv * k2[ch];
+          a3 += qv * k3[ch];
         }
-        si[j] = acc * scale;
+        si[j] = a0 * scale;
+        si[j + 1] = a1 * scale;
+        si[j + 2] = a2 * scale;
+        si[j + 3] = a3 * scale;
+      }
+      for (; j < t_len; j++) {
+        const float* kj = key.row(j) + off;
+        float a = 0.0f;
+        for (int ch = 0; ch < k; ch++) a += qi[ch] * kj[ch];
+        si[j] = a * scale;
+      }
+      for (int d = std::max(-w, -i); d <= w && i + d < t_len; d++) {
+        const float* rk = emb_rel_k_.row(d + w);
+        float a = 0.0f;
+        for (int ch = 0; ch < k; ch++) a += qi[ch] * rk[ch];
+        si[i + d] += a * scale;
       }
       ops::softmaxInplace(si, t_len);
-    }
-    for (int i = 0; i < t_len; i++) {
-      const float* si = scores.row(i);
+
       float* mi = merged.row(i) + off;
-      for (int ch = 0; ch < k; ch++) {
-        float acc = 0.0f;
-        for (int j = 0; j < t_len; j++) acc += si[j] * v.at(j, off + ch);
-        for (int d = -w; d <= w; d++) {
-          int j = i + d;
-          if (j < 0 || j >= t_len) continue;
-          acc += si[j] * emb_rel_v_.at(d + w, ch);
+      for (int c0 = 0; c0 < k; c0 += 8) {
+        int cn = std::min(8, k - c0);
+        float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        if (cn == 8) {
+          for (int jj = 0; jj < t_len; jj++) {
+            const float* vj = v.row(jj) + off + c0;
+            float sj = si[jj];
+#pragma GCC unroll 8
+            for (int c = 0; c < 8; c++) acc[c] += sj * vj[c];
+          }
+        } else {
+          for (int jj = 0; jj < t_len; jj++) {
+            const float* vj = v.row(jj) + off + c0;
+            float sj = si[jj];
+            for (int c = 0; c < cn; c++) acc[c] += sj * vj[c];
+          }
         }
-        mi[ch] = acc;
+        for (int d = std::max(-w, -i); d <= w && i + d < t_len; d++) {
+          const float* rv = emb_rel_v_.row(d + w) + c0;
+          float sj = si[i + d];
+          for (int c = 0; c < cn; c++) acc[c] += sj * rv[c];
+        }
+        for (int c = 0; c < cn; c++) mi[c0 + c] = acc[c];
       }
     }
   }
@@ -193,3 +244,5 @@ class Attention {
 };
 
 }  // namespace tinytts
+
+#pragma GCC pop_options

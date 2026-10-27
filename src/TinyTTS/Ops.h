@@ -13,15 +13,13 @@
 #include "TinyTTS/PsramStlAllocator.h"
 #include "TinyTTS/WeightStore.h"
 
-// Optional: SIMD-accelerated dot products for ESP32-S3/P4. Float32
-// (dsps_dotprod_f32) comes from the Arduino-ESP32 core's OWN bundled
-// esp-dsp component (~3.3.x+ cores ship one) -- found automatically via
-// <dsps_dotprod.h>, nothing to vendor for that part. Both conv1d() and
-// convTranspose1d() transpose their weight tiles into a per-tap-contiguous
-// layout (see their own docs) specifically so every hot-path call is the
-// plain unstrided dsps_dotprod_f32 -- esp-dsp's strided dsps_dotprode_f32
-// and its mulc()/add() pair (formerly used for convTranspose1d's scatter,
-// see docs/performance.md) are no longer needed at all. INT8
+// Optional: esp-dsp's float32 dot product (dsps_dotprod_f32) for linear()
+// on ESP32-S3/P4, from the Arduino-ESP32 core's OWN bundled esp-dsp
+// component (~3.3.x+ cores ship one) -- found automatically via
+// <dsps_dotprod.h>, nothing to vendor for that part. conv1d() and
+// convTranspose1d() no longer use it: their register-blocked kernels
+// (detail::conv1dTiles(), see docs/performance.md) are plain C++, faster
+// for the decoder's small channel counts than one call per output. INT8
 // (tinytts::dspsDotProdS8, used by conv1d()'s INT8-activation path) is
 // vendored in src/int8-dotprod/ instead, via a quoted, project-relative
 // include, NOT <dsps_dotprod.h> -- the core's bundled component doesn't
@@ -39,12 +37,10 @@
 #define TINYTTS_HAVE_ESP_DSP 1
 #endif
 
-// Optional: SIMD-accelerated float32 dot products via plain ARM NEON --
-// e.g. a Raspberry Pi 4's Cortex-A72 (desktop CLI build only; ESP32 chips
-// are Xtensa/RISC-V, never ARM, hence mutually exclusive with the
-// TINYTTS_HAVE_ESP_DSP block above). Same per-tap weight transpose as the
-// esp-dsp path above means every hot-path NEON call here is a plain
-// contiguous vld1q_f32 load, no manual strided gather needed.
+// Optional: SIMD-accelerated float32 dot products via plain ARM NEON for
+// linear() -- e.g. a Raspberry Pi 4's Cortex-A72 (desktop CLI build only;
+// ESP32 chips are Xtensa/RISC-V, never ARM, hence mutually exclusive with
+// the TINYTTS_HAVE_ESP_DSP block above).
 #if !defined(TINYTTS_HAVE_ESP_DSP) && \
     (defined(__ARM_NEON) || defined(__ARM_NEON__) || defined(__aarch64__)) && __has_include(<arm_neon.h>)
 #include <arm_neon.h>
@@ -105,6 +101,20 @@
 // this isn't safe to ship even opt-in. See git history if a future
 // PSRAM-only weight source makes this worth revisiting.
 
+// The ops below are where synthesis spends its time: compile them with -O3
+// even when the sketch is built with the Arduino default -Os (see
+// docs/performance.md, "Kernels for small channel counts"). Restored at the
+// end of this file. TINYTTS_SMALL_CODE (the Tang Nano 20K, whose TINYTTS_HOT
+// code has to fit in its internal SRAM) keeps the sketch's level and skips
+// the unrolled kernel variants.
+#if defined(ARDUINO_ARCH_TANGNANO20K) && !defined(TINYTTS_SMALL_CODE)
+#define TINYTTS_SMALL_CODE 1
+#endif
+#pragma GCC push_options
+#ifndef TINYTTS_SMALL_CODE
+#pragma GCC optimize("O3")
+#endif
+
 namespace tinytts {
 
 /**
@@ -141,22 +151,6 @@ inline void neonDotProd(const float* a, const float* b, float* dot, int n) {
   float sum = neonHsum(acc);
   for (; i < n; i++) sum += a[i] * b[i];
   *dot = sum;
-}
-
-/// Fused scale-and-accumulate: y[i] += xv*w[i] for i in [0,n), both sides
-/// contiguous -- convTranspose1d()'s scatter update, after its weight tile
-/// has been transposed into a per-tap-contiguous layout (mirroring
-/// conv1d()'s own weight transpose, see conv1d()'s doc). A real vector FMA
-/// per 4 elements, unlike esp-dsp which has no float32 multiply-accumulate
-/// primitive at all (checked directly against its vendored source).
-inline void neonMla(float* y, const float* w, int n, float xv) {
-  float32x4_t vxv = vdupq_n_f32(xv);
-  int i = 0;
-  for (; i + 4 <= n; i += 4) {
-    float32x4_t vy = vmlaq_f32(vld1q_f32(y + i), vxv, vld1q_f32(w + i));
-    vst1q_f32(y + i, vy);
-  }
-  for (; i < n; i++) y[i] += xv * w[i];
 }
 
 }  // namespace detail
@@ -613,9 +607,8 @@ TINYTTS_HOT inline Mat linear(const Mat& x, const Mat& w, const std::vector<floa
       float acc = bias.empty() ? 0.0f : bias[co];
       const float* wr = w.row(co);
 #ifdef TINYTTS_HAVE_ESP_DSP
-      // Both xr and wr are plain contiguous Mat rows here (unlike
-      // conv1d()'s tiled/strided weight layout), so the unstrided,
-      // slightly-faster dsps_dotprod_f32 applies directly. NOTE: despite
+      // Both xr and wr are plain contiguous Mat rows here, so the
+      // unstrided dsps_dotprod_f32 applies directly. NOTE: despite
       // upstream's doc comment claiming "*dest += ...", every real
       // implementation (ansi/ae32/aes3, checked directly in the vendored
       // source) does `*dest = acc` -- an overwrite, not an accumulate.
@@ -642,59 +635,27 @@ TINYTTS_HOT inline Mat linear(const Mat& x, const Mat& w, const std::vector<floa
 // allocation in these hot loops. Generous headroom over the real max.
 constexpr int kMaxKernelSize = 64;
 
-// Bound on cin*k for conv1d() / cout*k for convTranspose1d() (one weight
-// row's element count, a.k.a. row_size below) -- used to size small, fixed
-// internal-heap scratch buffers (InternalVector/AlignedInternalVector, see
-// their call sites) for both ops' weight-tile transpose, conv1d's
-// per-timestep input-gather, and its INT8-activation per-window quantize
-// buffer (see their own docs for why each exists). This is the actual
-// verified maximum across every layer in the shipped decoder, not a padded
-// guess -- deliberately NOT given extra headroom the way kMaxKernelSize
-// above is, to keep these buffers' internal-RAM footprint tight (see
-// kWeightTileRows's doc for the internal-RAM-exhaustion story this
-// project's own history already warns about).
-//
-// These were plain STACK arrays (`float buf[kMaxRowSize]`) at first --
-// switched to InternalVector after a real ESP32-S3 crash (Guru Meditation,
-// "Stack canary watchpoint triggered (loopTask)") once the INT8-activation
-// path added one more such buffer: `conv1d()`'s tile lambda can run on the
-// calling thread directly (the Arduino main loopTask) rather than always on
-// TileSplitter's dedicated 16KB worker-task stack, and loopTask's own,
-// much smaller default stack was already mostly spent by the rest of the
-// synthesis call chain before conv1d() even runs. Internal-heap allocation
-// (same allocator wtile/wtile_i8 already use) sidesteps the question of
-// which thread's stack budget applies entirely.
-// Verified by direct runtime instrumentation across a full speak() call
-// (every conv1d()/convTranspose1d() call site, not just the ones a static
-// read of the model source suggested -- an earlier attempt at this bound,
-// based on reading research/tiny_tts's Python reference config, missed
-// DurationPredictor's and TransformerBlock's FFN conv1d calls entirely and
-// separately got the shipped model's actual filter_channels wrong (256, not
-// the config file's 128) -- both mistakes caused a real stack-buffer
-// overflow/crash before this was caught and re-measured directly).
-// Real max: conv1d's largest is DurationPredictor's conv_2 (Cin=256, K=3 ->
-// 768); convTranspose1d's largest is the decoder's stage-0 upsample
-// (Cout=32, K=16 -> 512). Channel counts and kernel sizes are fixed by the
-// model architecture, not by input text, so this holds for every possible
-// input, not just the utterance used to measure it -- but if the model
-// architecture ever changes (more channels, larger kernels, a new module
-// that also calls these ops), this constant must be re-verified against the
-// new real max, ideally the same way (instrument and run, not just read the
-// source) -- undersizing it means these stack buffers silently overflow.
-constexpr int kMaxRowSize = 768;
+// Scratch buffers in the conv kernels (decoded weight tiles, one decoded
+// weight row) live on the internal heap (InternalVector), never on the
+// stack: they were plain stack arrays at first, and crashed a real ESP32-S3
+// (Guru Meditation, "Stack canary watchpoint triggered (loopTask)") --
+// conv1d() also runs on the calling thread, the Arduino loopTask, whose
+// stack is mostly spent by the rest of the synthesis call chain already.
+// They are sized from the layer's own shape, so no fixed upper bound on
+// cin*k is needed any more.
 
-// Rows (dim0 of the weight tensor -- Cout for conv1d, Cin for
-// convTranspose1d) decoded into internal RAM at a time. A whole-tensor cache
+// Output channels per weight tile on conv1d()'s INT8-activation path (the
+// float32 kernels use their own tile widths, see conv1dFloat()), decoded
+// into internal RAM one tile at a time. A whole-tensor cache
 // was tried first (see git history) and crashed on real ESP32-S3 hardware
 // with std::bad_alloc: internal RAM left over after FreeRTOS/I2S/WiFi-BT
 // reservations turned out to be far less than the ~130KB a full tensor can
 // need, and even a single conv1d's much smaller ~49KB tensor failed to
 // allocate. A small fixed tile keeps the per-allocation footprint tiny
-// (worst case in this model: 8 rows * 512 floats/row * 4 bytes = 16KB) while
-// still turning most of the T-fold redundant PSRAM weight refetch (the
-// original problem the user's tiled-GEMM suggestion was pointing at) into a
-// per-tile fetch instead -- each row is decoded once per tile pass rather
-// than once per output timestep.
+// while still turning the T-fold redundant weight refetch into a per-tile
+// fetch -- each row is decoded once per tile pass rather than once per
+// output timestep. (The float32 path's shared whole-tensor cache is bounded
+// by kConvWeightCacheBytes and checks the free internal RAM first.)
 constexpr int kWeightTileRows = 8;
 
 #ifdef TINYTTS_HAVE_TASK
@@ -706,9 +667,10 @@ inline int& numWorkersRef() {
 }  // namespace detail
 #endif
 
-/// How many participants (calling thread + workers) conv1d()/
-/// convTranspose1d() split their tile loop across via the shared
-/// TileSplitter (sharedSplitter(), below) -- 2 (default) matches ESP32's
+/// How many participants (calling thread + workers) conv1d(),
+/// convTranspose1d() and the attention split their work across (timesteps,
+/// channel tiles or rows) via the shared TileSplitter (sharedSplitter(),
+/// below) -- 2 (default) matches ESP32's
 /// two real physical cores; on desktop this can be raised to use more.
 /// Must be called before the first synthesize() call: sharedSplitter()'s
 /// worker pool is created lazily on first use and persists for the
@@ -738,8 +700,8 @@ inline int numWorkers() {
 /// weights (dtype 2, see WeightStore.h), rescaling the int32 result back to
 /// float once at the end -- a genuine speed/quality tradeoff, not just
 /// weights-only quantization's float-activation scheme. Only `conv1d()`
-/// honors this (see its own doc for why `convTranspose1d()` doesn't: its
-/// scatter pattern has no single dot-product primitive to swap in). On
+/// honors this; `convTranspose1d()` (five calls, a few percent of the
+/// decoder) stays float32. On
 /// ESP32 (TINYTTS_HAVE_ESP_DSP), the dot product itself runs as real SIMD
 /// (dsps_dp_s8); on the Tang Nano 20K with Tools > AI Accelerator enabled
 /// (TINYTTS_HAVE_TANG_AI) it runs on the on-chip INT8 engine, which also
@@ -770,38 +732,332 @@ inline DecoderPrecision& decoderPrecisionRef() {
 inline void setDecoderPrecision(DecoderPrecision p) { detail::decoderPrecisionRef() = p; }
 inline DecoderPrecision decoderPrecision() { return detail::decoderPrecisionRef(); }
 
-/// The one TileSplitter shared by conv1d() and convTranspose1d() -- they're
-/// never called concurrently with each other (one sequential synthesis
-/// pipeline, stage by stage), so sharing a single pool avoids paying for
-/// 2x the worker tasks two separate pools would otherwise need.
+/// The one TileSplitter shared by conv1d(), convTranspose1d() and the
+/// attention -- they're never called concurrently with each other (one
+/// sequential synthesis pipeline, stage by stage), so sharing a single pool
+/// avoids paying for the worker tasks separate pools would otherwise need.
 inline TileSplitter& sharedSplitter() {
   static TileSplitter splitter(numWorkers());
   return splitter;
 }
 
-// Forward-declared: defined further below, but convTranspose1d() (just
-// below conv1d()) needs it to merge its per-participant accumulators.
-inline void addInplace(Mat& a, const Mat& b);
+// Smallest conv (in multiply-adds) that is split across the cores: a split
+// costs at least one FreeRTOS tick (TileSplitter's delay(1) handoff), about
+// as long as ~100k multiply-adds take on an ESP32-S3.
+constexpr long kMinSplitMacs = 1L << 17;
+
+// Below this many timesteps the cores split a conv's output-channel tiles
+// instead of its timesteps: splitting the time makes every core decode all
+// of the weights, which for the encoder's and duration predictor's ~20
+// timesteps costs more than it saves.
+constexpr int kMinTimeSplitRows = 512;
+
+// Largest float32 weight tensor conv1d() decodes into internal RAM once,
+// shared by the cores, when it splits the timesteps (all decoder convs but
+// the largest stage-0 ones fit). It is only used when the largest free
+// internal block also leaves kInternalRamReserve over.
+constexpr size_t kConvWeightCacheBytes = 32 * 1024;
+constexpr size_t kInternalRamReserve = 64 * 1024;
+
+/// What conv1d() does with each result value (bias included), in this
+/// order: adds `residual`, applies LeakyReLU with `slope` (1 = none), then
+/// stores the value in the returned Mat -- or in `*into` instead (already
+/// shaped [T, Cout]; may be `residual` itself) -- and/or adds it times
+/// `sum_scale` to `*sum` (overwriting when `sum_init`; with `sum` and no
+/// `into` the returned Mat is empty). With `leaky` it also stores
+/// LeakyReLU(value, leaky_slope) there (resized if needed). The decoder's
+/// resblocks use this to skip most of their passes over the activations in
+/// PSRAM -- once the arithmetic is fast those passes take as long.
+struct ConvOut {
+  const Mat* residual = nullptr;
+  float slope = 1.0f;
+  Mat* into = nullptr;
+  Mat* sum = nullptr;
+  float sum_scale = 1.0f;
+  bool sum_init = false;
+  Mat* leaky = nullptr;
+  float leaky_slope = 0.1f;
+};
+
+namespace detail {
+
+inline bool internalRamFits(size_t bytes) {
+#ifdef ESP32
+  return heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) >= bytes + kInternalRamReserve;
+#else
+  (void)bytes;
+  return true;
+#endif
+}
+
+/// ConvOut resolved to raw pointers. Every buffer is [T, Cout], so one
+/// element index addresses all of them.
+struct ConvDst {
+  float* y = nullptr;
+  const float* res = nullptr;
+  float* sum = nullptr;
+  float* leaky = nullptr;
+  float slope = 1.0f, sum_scale = 1.0f, leaky_slope = 0.1f;
+  bool sum_init = false;
+};
+
+/// Stores one output timestep's CO accumulators (bias already included)
+/// starting at element i0; only the tile's first `rows` channels are real,
+/// the rest are zero-weight padding.
+template <int CO>
+TINYTTS_HOT inline void convStore(const float* acc, size_t i0, int rows, const ConvDst& d) {
+#pragma GCC unroll 8
+  for (int c = 0; c < CO; c++) {
+    if (c >= rows) break;
+    size_t i = i0 + c;
+    float v = acc[c];
+    if (d.res) v += d.res[i];
+    if (v < 0.0f) v *= d.slope;
+    if (d.y) d.y[i] = v;
+    if (d.sum) d.sum[i] = d.sum_init ? v * d.sum_scale : d.sum[i] + v * d.sum_scale;
+    if (d.leaky) d.leaky[i] = v < 0.0f ? v * d.leaky_slope : v;
+  }
+}
+
+/// conv1d()'s float32 kernel: timesteps [t0, t1) of `ntiles` consecutive
+/// tiles of CO output channels, the first starting at channel co0. `wt`
+/// holds those tiles' weights as [tile][k][cin][CO] (zero for channels past
+/// Cout), `bt` their bias as [tile][CO]. Computes TB timesteps x CO
+/// channels per pass, all of them in registers (CO*TB = 8), so each loaded
+/// input and weight value feeds several multiply-adds -- the decoder's
+/// channel counts go down to 2, far too small for one dot-product call per
+/// output (see docs/performance.md). The tiles are the inner loop, so each
+/// block of input rows is read from PSRAM once for all of them. CIN != 0
+/// fixes the input channel count at compile time, which unrolls the
+/// innermost loop for the decoder's narrow layers. Timesteps whose taps all
+/// lie inside x skip the bounds checks.
+template <int CO, int TB, int CIN>
+TINYTTS_HOT inline void conv1dTiles(const Mat& x, const float* wt, const float* bt, int ntiles, int co0, int cout,
+                                    int k, int dilation, int pad, int t0, int t1, const ConvDst& dst) {
+  const int T = x.rows();
+  const int cin = CIN ? CIN : x.cols();
+  const float* xd = x.row(0);
+  const size_t tile_size = (size_t)k * cin * CO;
+  auto edge = [&](int t) {
+    for (int tile = 0; tile < ntiles; tile++) {
+      const float* wtile = wt + tile * tile_size;
+      float acc[CO];
+      for (int c = 0; c < CO; c++) acc[c] = bt[tile * CO + c];
+      for (int kk = 0; kk < k; kk++) {
+        int ti = t + kk * dilation - pad;
+        if (ti < 0 || ti >= T) continue;
+        const float* xr = xd + (size_t)ti * cin;
+        const float* wk = wtile + (size_t)kk * cin * CO;
+        for (int ci = 0; ci < cin; ci++) {
+          float xv = xr[ci];
+#pragma GCC unroll 8
+          for (int c = 0; c < CO; c++) acc[c] += xv * wk[ci * CO + c];
+        }
+      }
+      int c0 = co0 + tile * CO;
+      convStore<CO>(acc, (size_t)t * cout + c0, cout - c0, dst);
+    }
+  };
+  int lo = std::max(t0, pad), hi = std::min(t1, T - pad);
+  int t = t0;
+  for (; t < std::min(lo, t1); t++) edge(t);
+  for (; t + TB <= hi; t += TB) {
+    for (int tile = 0; tile < ntiles; tile++) {
+      const float* wtile = wt + tile * tile_size;
+      float acc[TB][CO];
+#pragma GCC unroll 8
+      for (int j = 0; j < TB; j++)
+#pragma GCC unroll 8
+        for (int c = 0; c < CO; c++) acc[j][c] = bt[tile * CO + c];
+      for (int kk = 0; kk < k; kk++) {
+        const float* xb = xd + (size_t)(t + kk * dilation - pad) * cin;
+        const float* wk = wtile + (size_t)kk * cin * CO;
+#pragma GCC unroll 32
+        for (int ci = 0; ci < cin; ci++) {
+          const float* wc = wk + ci * CO;
+#pragma GCC unroll 8
+          for (int j = 0; j < TB; j++) {
+            float xv = xb[j * cin + ci];
+#pragma GCC unroll 8
+            for (int c = 0; c < CO; c++) acc[j][c] += xv * wc[c];
+          }
+        }
+      }
+      int c0 = co0 + tile * CO;
+      for (int j = 0; j < TB; j++) convStore<CO>(acc[j], (size_t)(t + j) * cout + c0, cout - c0, dst);
+    }
+  }
+  for (; t < t1; t++) edge(t);
+}
+
+/// Decodes conv1d() weight tile `tile` ([Cout, Cin, K] as stored) into
+/// `wt` as [k][cin][CO] and its bias into `bt`, zero past Cout. `rowbuf`
+/// holds one decoded [cin, k] row.
+template <int CO>
+inline void conv1dDecodeTile(const WeightStore::Entry& w, const std::vector<float>& bias, int tile, float* wt,
+                             float* bt, float* rowbuf) {
+  const int cout = w.shape[0], cin = w.shape[1], k = w.shape[2];
+  const size_t row_size = (size_t)cin * k;
+  int co0 = tile * CO;
+  int rows = std::min(CO, cout - co0);
+  if (rows < CO) std::fill(wt, wt + row_size * CO, 0.0f);
+  for (int r = 0; r < rows; r++) {
+    w.decodeRun((size_t)(co0 + r) * row_size, row_size, rowbuf);
+    for (int kk = 0; kk < k; kk++)
+      for (int ci = 0; ci < cin; ci++) wt[((size_t)kk * cin + ci) * CO + r] = rowbuf[(size_t)ci * k + kk];
+  }
+  for (int c = 0; c < CO; c++) bt[c] = (c < rows && !bias.empty()) ? bias[co0 + c] : 0.0f;
+}
+
+/// conv1d()'s float32 path. Long inputs (the decoder) split the timesteps
+/// across the cores -- the decoder's later stages have 8 or fewer output
+/// channels, which as channel tiles left the second core idle -- with the
+/// weights decoded once into internal RAM when they fit; short inputs split
+/// the channel tiles (see kMinTimeSplitRows). Each participant writes
+/// disjoint elements of the outputs. Scratch buffers are on the internal
+/// heap, not the stack: this may run on the Arduino loopTask, whose stack is
+/// mostly spent already (see the note above kWeightTileRows).
+template <int CO, int TB, int CIN>
+TINYTTS_HOT inline void conv1dFloat(const Mat& x, const WeightStore::Entry& w, const std::vector<float>& bias,
+                                    int dilation, int pad, const ConvDst& dst) {
+  const int cout = w.shape[0], cin = w.shape[1], k = w.shape[2], T = x.rows();
+  const size_t row_size = (size_t)cin * k, tile_size = row_size * CO;
+  const int num_tiles = (cout + CO - 1) / CO;
+  int parts = (long)T * cout * (long)row_size >= kMinSplitMacs ? sharedSplitter().numWorkers() : 1;
+  bool by_time = parts > 1 && T >= kMinTimeSplitRows;
+  size_t all_bytes = tile_size * num_tiles * sizeof(float);
+
+  if (by_time && all_bytes <= kConvWeightCacheBytes && internalRamFits(all_bytes)) {
+    InternalVector<float> wt, bt, rowbuf;
+    wt.resize(tile_size * num_tiles);
+    bt.resize((size_t)num_tiles * CO);
+    rowbuf.resize(row_size);
+    for (int tile = 0; tile < num_tiles; tile++)
+      conv1dDecodeTile<CO>(w, bias, tile, wt.data() + tile * tile_size, bt.data() + tile * CO, rowbuf.data());
+    sharedSplitter().run(parts, [&](int p0, int p1, int) {
+      int t0 = (int)((long)T * p0 / parts), t1 = (int)((long)T * p1 / parts);
+      conv1dTiles<CO, TB, CIN>(x, wt.data(), bt.data(), num_tiles, 0, cout, k, dilation, pad, t0, t1, dst);
+    });
+    return;
+  }
+
+  // Each call decodes its tiles one at a time: tiles [tile0, tile1) over
+  // timesteps [t0, t1).
+  auto tiles = [&](int tile0, int tile1, int t0, int t1) TINYTTS_HOT {
+    InternalVector<float> wt, rowbuf;
+    wt.resize(tile_size);
+    rowbuf.resize(row_size);
+    float bt[CO];
+    for (int tile = tile0; tile < tile1; tile++) {
+      conv1dDecodeTile<CO>(w, bias, tile, wt.data(), bt, rowbuf.data());
+      conv1dTiles<CO, TB, CIN>(x, wt.data(), bt, 1, tile * CO, cout, k, dilation, pad, t0, t1, dst);
+    }
+  };
+  if (by_time) {
+    sharedSplitter().run(parts, [&](int p0, int p1, int) {
+      tiles(0, num_tiles, (int)((long)T * p0 / parts), (int)((long)T * p1 / parts));
+    });
+  } else if (parts > 1) {
+    sharedSplitter().run(num_tiles, [&](int tile0, int tile1, int) { tiles(tile0, tile1, 0, T); });
+  } else {
+    tiles(0, num_tiles, 0, T);
+  }
+}
+
+template <int CO, int TB>
+inline void conv1dFloatCin(const Mat& x, const WeightStore::Entry& w, const std::vector<float>& bias, int dilation,
+                           int pad, const ConvDst& dst) {
+#ifdef TINYTTS_SMALL_CODE
+  return conv1dFloat<CO, TB, 0>(x, w, bias, dilation, pad, dst);
+#endif
+  switch (w.shape[1]) {
+    case 2: return conv1dFloat<CO, TB, 2>(x, w, bias, dilation, pad, dst);
+    case 4: return conv1dFloat<CO, TB, 4>(x, w, bias, dilation, pad, dst);
+    case 8: return conv1dFloat<CO, TB, 8>(x, w, bias, dilation, pad, dst);
+    case 16: return conv1dFloat<CO, TB, 16>(x, w, bias, dilation, pad, dst);
+    case 32: return conv1dFloat<CO, TB, 32>(x, w, bias, dilation, pad, dst);
+    default: return conv1dFloat<CO, TB, 0>(x, w, bias, dilation, pad, dst);
+  }
+}
+
+/// Applies ConvOut to an already computed plain result `y` -- for the
+/// paths that don't fuse it (INT8 activations, the Tang Nano's
+/// accelerator). Returns what conv1d() returns.
+inline Mat convApplyOut(Mat y, const ConvOut& out) {
+  if (!out.residual && out.slope == 1.0f && !out.into && !out.sum && !out.leaky) return y;
+  if (out.leaky && (out.leaky->rows() != y.rows() || out.leaky->cols() != y.cols()))
+    *out.leaky = Mat(y.rows(), y.cols());
+  for (size_t i = 0; i < y.data().size(); i++) {
+    float v = y.data()[i];
+    if (out.residual) v += out.residual->data()[i];
+    if (v < 0.0f) v *= out.slope;
+    y.data()[i] = v;
+    if (out.into) out.into->data()[i] = v;
+    if (out.sum) out.sum->data()[i] = out.sum_init ? v * out.sum_scale : out.sum->data()[i] + v * out.sum_scale;
+    if (out.leaky) out.leaky->data()[i] = v < 0.0f ? v * out.leaky_slope : v;
+  }
+  return (out.into || out.sum) ? Mat() : y;
+}
+
+}  // namespace detail
 
 /// General Conv1d, weight shape [Cout, Cin, K], "same" padding
-/// (pad=dilation*(K-1)/2, K odd), stride 1. Tiles over Cout in
-/// kWeightTileRows-row chunks (see that constant's doc): each output
-/// channel's result only depends on its own weight row, so tiling the outer
-/// loop over co is exact, not an approximation -- just trades one full pass
-/// over x per tile (still PSRAM traffic, but far less than the weight-side
-/// traffic this avoids) for a bounded, internal-RAM-safe weight cache.
-TINYTTS_HOT inline Mat conv1d(const Mat& x, const WeightStore::Entry& w, const std::vector<float>& bias, int dilation = 1) {
+/// (pad=dilation*(K-1)/2, K odd), stride 1. `out` optionally fuses a
+/// residual add, LeakyReLU, an in-place destination, a running sum and a
+/// LeakyReLU'd copy into the output (see ConvOut).
+///
+/// Float32 (the default) runs detail::conv1dFloat(). The INT8-activation
+/// path tiles over Cout in kWeightTileRows-row chunks (see that constant's
+/// doc): each output channel's result only depends on its own weight row,
+/// so tiling the outer loop over co is exact, not an approximation.
+TINYTTS_HOT inline Mat conv1d(const Mat& x, const WeightStore::Entry& w, const std::vector<float>& bias, int dilation = 1,
+                              const ConvOut& out = ConvOut()) {
   TINYTTS_PROFILE_SCOPE(kConv1d);
   int cout = w.shape[0], cin = w.shape[1], k = w.shape[2];
   int pad = dilation * (k - 1) / 2;
   int T = x.rows();
-  Mat y(T, cout);
-  size_t row_size = (size_t)cin * k;
-  int num_tiles = (cout + kWeightTileRows - 1) / kWeightTileRows;
+
+  auto floatPath = [&]() -> Mat {
+    Mat y;
+    detail::ConvDst d;
+    if (out.into) {
+      d.y = out.into->data().data();
+    } else if (!out.sum) {
+      y = Mat(T, cout);
+      d.y = y.data().data();
+    }
+    if (out.residual) d.res = out.residual->data().data();
+    if (out.sum) d.sum = out.sum->data().data();
+    if (out.leaky) {
+      if (out.leaky->rows() != T || out.leaky->cols() != cout) *out.leaky = Mat(T, cout);
+      d.leaky = out.leaky->data().data();
+    }
+    d.slope = out.slope;
+    d.sum_scale = out.sum_scale;
+    d.sum_init = out.sum_init;
+    d.leaky_slope = out.leaky_slope;
+    // CO*TB = 8 accumulators: channel tiles of 4 for wide layers; narrow
+    // layers block more timesteps instead.
+    if (cout >= 4)
+      detail::conv1dFloatCin<4, 2>(x, w, bias, dilation, pad, d);
+    else if (cout >= 2)
+      detail::conv1dFloatCin<2, 4>(x, w, bias, dilation, pad, d);
+    else
+      detail::conv1dFloatCin<1, 8>(x, w, bias, dilation, pad, d);
+    return y;
+  };
 
   // Only decoder conv weights are ever dtype 2 (see WeightStore.h), but
   // check it explicitly rather than assume -- this op is generic.
   bool use_int8 = decoderPrecision() == DecoderPrecision::kInt8Activations && w.dtype == 2;
+#ifdef TINYTTS_HAVE_TANG_AI
+  if (!use_int8 && !accelerateFloatOps()) return floatPath();
+#else
+  if (!use_int8) return floatPath();
+#endif
+  Mat y(T, cout);
+  size_t row_size = (size_t)cin * k;
+  int num_tiles = (cout + kWeightTileRows - 1) / kWeightTileRows;
 
   // cin padded up to a multiple of kSimdAlign (16) with zero bytes --
   // lets the INT8 SIMD kernel (esp_nn_dot_s8_aligned_esp32s3, see
@@ -899,177 +1155,101 @@ TINYTTS_HOT inline Mat conv1d(const Mat& x, const WeightStore::Entry& w, const s
   // accelerated result can't leak through.
   if (use_int8) {
     detail::initBias(y, bias);
-    if (detail::conv1dInt8Accel(xq.data(), x_scale.data(), cin_padded, w, dilation, pad, y)) return y;
-  } else if (accelerateFloatOps() && detail::conv1dFloatAccel(x, w, bias, dilation, pad, y)) {
-    return y;
+    if (detail::conv1dInt8Accel(xq.data(), x_scale.data(), cin_padded, w, dilation, pad, y))
+      return detail::convApplyOut(std::move(y), out);
+  } else if (detail::conv1dFloatAccel(x, w, bias, dilation, pad, y)) {
+    return detail::convApplyOut(std::move(y), out);
   }
 #endif
+  if (!use_int8) return floatPath();  // the accelerator declined
 
-  // Each output channel co is written by exactly one tile, so splitting the
-  // tile range across two workers (see TileSplitter) writes disjoint
-  // columns of y -- no race, as long as each half decodes its weight rows
-  // into its OWN wtile rather than a buffer shared between them (hence
-  // wtile being local to this lambda, not a shared static, when running
-  // split -- see TileSplitter's doc for why that matters).
+  // INT8 activations from here on. Each output channel co is written by
+  // exactly one tile, so splitting the tile range across two workers (see
+  // TileSplitter) writes disjoint columns of y -- no race, as long as each
+  // half decodes its weight rows into its OWN wtile_i8 rather than a buffer
+  // shared between them (hence wtile_i8 being local to this lambda, not a
+  // shared static -- see TileSplitter's doc for why that matters).
   size_t row_size_i8 = (size_t)cin_padded * k;  // wtile_i8's per-output-row size (padded stride), vs. row_size (cin*k, unpadded, used to index w.raw)
   auto tileRange = [&](int tile0, int tile1) TINYTTS_HOT {
-    InternalVector<float> wtile;
-    // INT8 path only: the tile's weights, reshaped from the raw [cin,k]
-    // interleaved layout into k separate CONTIGUOUS, zero-padded (to
-    // cin_padded) [cin_padded] arrays -- esp_nn_dot_s8_aligned_esp32s3
+    // The tile's weights, reshaped from the raw [cin,k] interleaved layout
+    // into k separate CONTIGUOUS, zero-padded (to cin_padded) [cin_padded]
+    // arrays -- esp_nn_dot_s8_aligned_esp32s3
     // (unlike dsps_dotprode_f32) has no strided/step variant and requires
     // a length that's a multiple of 16, so this reshape+pad is what makes
     // a single SIMD dot-product call per tap possible at all. Read
-    // straight from w.raw (no float dequant at all, unlike decodeRun() --
-    // cheaper than the float32 path, not just different). AlignedInternal-
+    // straight from w.raw (no float dequant, unlike decodeRun()). AlignedInternal-
     // Vector, not InternalVector: same 16-byte-alignment requirement as
     // xq above, see AlignedStlAllocator.h. A fresh vector each tileRange()
     // call (per-participant, not static -- see this lambda's own doc), so
     // resize()'s zero-initialization already covers the padding columns,
     // no explicit memset needed here (unlike xq, which is static/reused).
     AlignedInternalVector<int8_t> wtile_i8;
-    if (use_int8) {
-      wtile_i8.resize((size_t)kWeightTileRows * row_size_i8);
-    } else {
-      wtile.resize((size_t)kWeightTileRows * row_size);
-    }
+    wtile_i8.resize((size_t)kWeightTileRows * row_size_i8);
     const int8_t* xqrows[kMaxKernelSize];
-    float wscales[kWeightTileRows];  // INT8 path: this tile's per-row weight scales
+    float wscales[kWeightTileRows];  // this tile's per-row weight scales
     for (int tile = tile0; tile < tile1; tile++) {
       int co0 = tile * kWeightTileRows;
       int tile_rows = std::min(kWeightTileRows, cout - co0);
-      if (use_int8) {
-        for (int r = 0; r < tile_rows; r++) {
-          int co = co0 + r;
-          // Read once per tile, not once per timestep: row_scale may live
-          // in slow memory (e.g. memory-mapped flash on the Tang Nano 20K).
-          wscales[r] = w.rowScale(co);
-          for (int kk = 0; kk < k; kk++) {
-            int8_t* dst = wtile_i8.data() + (size_t)r * row_size_i8 + (size_t)kk * cin_padded;
-            for (int ci = 0; ci < cin; ci++) dst[ci] = (int8_t)w.raw[(size_t)co * row_size + (size_t)ci * k + kk];
-            // dst[cin..cin_padded) stays zero (fresh vector, see above).
-          }
-        }
-      } else {
-        // Decode this row in its native [cin,k] order into a small scratch
-        // buffer, then transpose into wtile as [k,cin] -- lets the
-        // per-timestep dot product below run as ONE fully-contiguous call
-        // over row_size (cin*k) elements instead of k separate
-        // strided/gathered calls, one per kernel tap. `rowbuf` is
-        // internal-heap-backed (InternalVector, same allocator as
-        // wtile/wtile_i8), NOT a raw stack array -- a real ESP32-S3 stack
-        // overflow crash (Guru Meditation, "Stack canary watchpoint
-        // triggered") was hit with this and xtap below as a plain
-        // `float buf[kMaxRowSize]` stack array during INT8-fusion
-        // development: the calling thread here can be the Arduino main
-        // loopTask, whose default stack is much smaller than
-        // TileSplitter's dedicated 16KB worker-task stack (see
-        // kMaxRowSize's doc) -- unlike that worker stack, the main task's
-        // budget is already mostly spent by the rest of the synthesis call
-        // chain before conv1d() even runs. Resized once per tileRange()
-        // call (per-participant, matching wtile_i8's own doc for why that
-        // matters), not per-row/per-timestep.
-        InternalVector<float> rowbuf;
-        rowbuf.resize((size_t)kMaxRowSize);
-        for (int r = 0; r < tile_rows; r++) {
-          w.decodeRun((size_t)(co0 + r) * row_size, row_size, rowbuf.data());
-          float* dst = wtile.data() + (size_t)r * row_size;
-          for (int kk = 0; kk < k; kk++)
-            for (int ci = 0; ci < cin; ci++) dst[(size_t)kk * cin + ci] = rowbuf[(size_t)ci * k + kk];
+      for (int r = 0; r < tile_rows; r++) {
+        int co = co0 + r;
+        // Read once per tile, not once per timestep: row_scale may live
+        // in slow memory (e.g. memory-mapped flash on the Tang Nano 20K).
+        wscales[r] = w.rowScale(co);
+        for (int kk = 0; kk < k; kk++) {
+          int8_t* dst = wtile_i8.data() + (size_t)r * row_size_i8 + (size_t)kk * cin_padded;
+          for (int ci = 0; ci < cin; ci++) dst[ci] = (int8_t)w.raw[(size_t)co * row_size + (size_t)ci * k + kk];
+          // dst[cin..cin_padded) stays zero (fresh vector, see above).
         }
       }
 
-      // Float32 path only: this tile's full receptive-field window for the
-      // CURRENT timestep, gathered into one contiguous [k,cin] buffer
-      // (zero-padded for out-of-range taps, matching wtile's transposed
-      // layout above) -- rebuilt per tile (redundant across tiles, like
-      // wtile's own per-tile weight decode), since caching it for every t
-      // up front would need a T*row_size buffer -- infeasible given T runs
-      // into the tens of thousands of frames deep in the decoder's upsample
-      // stages (see xq/x_scale's own doc above for the identical reasoning
-      // applied to activation quantization). Internal-heap-backed, not a
-      // stack array -- see rowbuf's doc just above for why (the real crash
-      // this caused).
-      InternalVector<float> xtap;
-      xtap.resize((size_t)kMaxRowSize);
       for (int t = 0; t < T; t++) {
         for (int kk = 0; kk < k; kk++) {
           int ti = t + kk * dilation - pad;
-          bool valid = ti >= 0 && ti < T;
-          xqrows[kk] = (use_int8 && valid) ? xq.data() + (size_t)ti * cin_padded : nullptr;
-          if (!use_int8) {
-            float* dst = xtap.data() + (size_t)kk * cin;
-            if (valid)
-              std::memcpy(dst, x.row(ti), (size_t)cin * sizeof(float));
-            else
-              std::memset(dst, 0, (size_t)cin * sizeof(float));
-          }
+          xqrows[kk] = (ti >= 0 && ti < T) ? xq.data() + (size_t)ti * cin_padded : nullptr;
         }
         float* yr = y.row(t);
         for (int r = 0; r < tile_rows; r++) {
           int co = co0 + r;
           float acc = bias.empty() ? 0.0f : bias[co];
-          if (use_int8) {
-            const int8_t* wrow = wtile_i8.data() + (size_t)r * row_size_i8;  // [k][cin_padded], contiguous per tap
-            // sum_kk dot_kk * x_scale[ti] * wscale == wscale * sum_kk dot_kk * x_scale[ti]:
-            // one weight-scale multiply per output instead of one per tap.
+          const int8_t* wrow = wtile_i8.data() + (size_t)r * row_size_i8;  // [k][cin_padded], contiguous per tap
+          // sum_kk dot_kk * x_scale[ti] * wscale == wscale * sum_kk dot_kk * x_scale[ti]:
+          // one weight-scale multiply per output instead of one per tap.
 #ifdef TINYTTS_FIXED_POINT
-            int64_t taps = 0;  // sum_kk dot_kk * x_scale_q[ti], see TINYTTS_FIXED_POINT
+          int64_t taps = 0;  // sum_kk dot_kk * x_scale_q[ti], see TINYTTS_FIXED_POINT
 #else
-            float taps = 0.0f;
+          float taps = 0.0f;
 #endif
-            for (int kk = 0; kk < k; kk++) {
-              if (!xqrows[kk]) continue;
-              int32_t dot = 0;
+          for (int kk = 0; kk < k; kk++) {
+            if (!xqrows[kk]) continue;
+            int32_t dot = 0;
 #ifdef TINYTTS_HAVE_ESP_DSP
-              // Real INT8 SIMD on ESP32-S3 (esp_nn_dot_s8_aligned_esp32s3,
-              // ported from espressif/esp-nn -- see dsps_dp_s8.h/NOTICE.md
-              // for why this project rolled its own instead of trusting
-              // esp-dsp's own dsps_dp_s8_aes3, which was found broken on
-              // real hardware). Scalar ansi fallback elsewhere (e.g.
-              // ESP32-P4, or if the alignment/length preconditions this
-              // op guarantees ever stop holding).
-              dspsDotProdS8(xqrows[kk], wrow + (size_t)kk * cin_padded, &dot, cin_padded);
+            // Real INT8 SIMD on ESP32-S3 (esp_nn_dot_s8_aligned_esp32s3,
+            // ported from espressif/esp-nn -- see dsps_dp_s8.h/NOTICE.md
+            // for why this project rolled its own instead of trusting
+            // esp-dsp's own dsps_dp_s8_aes3, which was found broken on
+            // real hardware). Scalar ansi fallback elsewhere (e.g.
+            // ESP32-P4, or if the alignment/length preconditions this
+            // op guarantees ever stop holding).
+            dspsDotProdS8(xqrows[kk], wrow + (size_t)kk * cin_padded, &dot, cin_padded);
 #else
-              // Desktop/other: identical quantization math, scalar loop --
-              // same audible quality tradeoff as the SIMD path, just not
-              // the speed one (real SIMD only compiles for ESP32-S3).
-              const int8_t* wk = wrow + (size_t)kk * cin_padded;
-              for (int ci = 0; ci < cin; ci++) dot += (int32_t)xqrows[kk][ci] * (int32_t)wk[ci];
+            // Desktop/other: identical quantization math, scalar loop --
+            // same audible quality tradeoff as the SIMD path, just not
+            // the speed one (real SIMD only compiles for ESP32-S3).
+            const int8_t* wk = wrow + (size_t)kk * cin_padded;
+            for (int ci = 0; ci < cin; ci++) dot += (int32_t)xqrows[kk][ci] * (int32_t)wk[ci];
 #endif
-              int ti = t + kk * dilation - pad;
+            int ti = t + kk * dilation - pad;
 #ifdef TINYTTS_FIXED_POINT
-              taps += (int64_t)dot * x_scale_q.q[ti];
+            taps += (int64_t)dot * x_scale_q.q[ti];
 #else
-              taps += (float)dot * x_scale[ti];
+            taps += (float)dot * x_scale[ti];
 #endif
-            }
-#ifdef TINYTTS_FIXED_POINT
-            acc += (float)taps * (x_scale_q.unit * wscales[r]);
-#else
-            acc += taps * wscales[r];
-#endif
-          } else {
-            // wrow is [k,cin], transposed+contiguous (see the weight-decode
-            // step above); xtap is this timestep's gathered [k,cin] input
-            // window in the identical layout -- so the whole tap loop
-            // collapses into ONE dot product over row_size (cin*k)
-            // elements, fully contiguous on both sides. This replaces what
-            // used to be k separate strided/gathered dot-product calls
-            // (one per kernel tap), each paying its own per-call overhead
-            // -- see kMaxRowSize's doc for the memory-safety reasoning
-            // behind how xtap/wtile are sized and reused.
-            const float* wrow = wtile.data() + (size_t)r * row_size;
-            float dot = 0.0f;
-#ifdef TINYTTS_HAVE_ESP_DSP
-            dsps_dotprod_f32(xtap.data(), wrow, &dot, (int)row_size);
-#elif defined(TINYTTS_HAVE_NEON)
-            detail::neonDotProd(xtap.data(), wrow, &dot, (int)row_size);
-#else
-            for (size_t i = 0; i < row_size; i++) dot += xtap[i] * wrow[i];
-#endif
-            acc += dot;
           }
+#ifdef TINYTTS_FIXED_POINT
+          acc += (float)taps * (x_scale_q.unit * wscales[r]);
+#else
+          acc += taps * wscales[r];
+#endif
           yr[co] = acc;
         }
       }
@@ -1077,134 +1257,105 @@ TINYTTS_HOT inline Mat conv1d(const Mat& x, const WeightStore::Entry& w, const s
   };
 
   sharedSplitter().run(num_tiles, [&](int tile0, int tile1, int /*participant*/) { tileRange(tile0, tile1); });
-  return y;
+  return detail::convApplyOut(std::move(y), out);
 }
+
+namespace detail {
+
+/// convTranspose1d()'s float32 kernel for output rows [t0, t1) of one tile
+/// of CO output channels starting at co0. Written as a gather: output row
+/// `to` receives input row ti through tap kk = to + padding - ti*stride, so
+/// with u = to + padding only the taps kk = u%stride + m*stride (m = 0, 1,
+/// ...) with ti = u/stride - m contribute -- k/stride taps per output row
+/// instead of scattering every input row over k outputs. `wt` is the
+/// tile's weights as [k][cin][CO] (zero past Cout), `bt` its bias. Each
+/// participant writes its own rows of y: no private accumulators to merge.
+template <int CO>
+TINYTTS_HOT inline void convTranspose1dTile(const Mat& x, const float* wt, const float* bt, int k, int stride,
+                                            int padding, int t0, int t1, int co0, Mat& y) {
+  const int t_in = x.rows(), cin = x.cols(), cout = y.cols();
+  int rows = std::min(CO, cout - co0);
+  for (int to = t0; to < t1; to++) {
+    int u = to + padding;
+    int phase = u % stride, q = u / stride;
+    float acc[CO];
+#pragma GCC unroll 8
+    for (int c = 0; c < CO; c++) acc[c] = bt[c];
+    for (int kk = phase, ti = q; kk < k; kk += stride, ti--) {
+      if (ti < 0 || ti >= t_in) continue;
+      const float* xr = x.row(ti);
+      const float* wk = wt + (size_t)kk * cin * CO;
+      for (int ci = 0; ci < cin; ci++) {
+        float xv = xr[ci];
+#pragma GCC unroll 8
+        for (int c = 0; c < CO; c++) acc[c] += xv * wk[ci * CO + c];
+      }
+    }
+    float* yr = y.row(to) + co0;
+    for (int c = 0; c < rows; c++) yr[c] = acc[c];
+  }
+}
+
+template <int CO>
+TINYTTS_HOT inline void convTranspose1dFloat(const Mat& x, const WeightStore::Entry& w,
+                                             const std::vector<float>& bias, int stride, int padding, Mat& y) {
+  const int cin = w.shape[0], cout = w.shape[1], k = w.shape[2], t_out = y.rows();
+  const size_t row_size = (size_t)cout * k;  // one stored [cout, k] row per input channel
+  const int num_tiles = (cout + CO - 1) / CO;
+  long macs = (long)t_out * cout * cin * ((k + stride - 1) / stride);
+  int parts = macs >= kMinSplitMacs ? sharedSplitter().numWorkers() : 1;
+  auto part = [&](int p0, int p1, int) TINYTTS_HOT {
+    int t0 = (int)((long)t_out * p0 / parts), t1 = (int)((long)t_out * p1 / parts);
+    // Internal heap, not the stack (see conv1dFloat()).
+    InternalVector<float> wt, rowbuf;
+    wt.resize((size_t)k * cin * CO);
+    rowbuf.resize(row_size);
+    float bt[CO];
+    for (int tile = 0; tile < num_tiles; tile++) {
+      int co0 = tile * CO;
+      int rows = std::min(CO, cout - co0);
+      if (rows < CO) std::fill(wt.begin(), wt.end(), 0.0f);
+      for (int ci = 0; ci < cin; ci++) {
+        w.decodeRun((size_t)ci * row_size, row_size, rowbuf.data());
+        for (int kk = 0; kk < k; kk++)
+          for (int r = 0; r < rows; r++) wt[((size_t)kk * cin + ci) * CO + r] = rowbuf[(size_t)(co0 + r) * k + kk];
+      }
+      for (int c = 0; c < CO; c++) bt[c] = (c < rows && !bias.empty()) ? bias[co0 + c] : 0.0f;
+      convTranspose1dTile<CO>(x, wt.data(), bt, k, stride, padding, t0, t1, co0, y);
+    }
+  };
+  if (parts > 1)
+    sharedSplitter().run(parts, part);
+  else
+    part(0, 1, 0);
+}
+
+}  // namespace detail
 
 /// ConvTranspose1d, weight shape [Cin, Cout, K] (PyTorch's ConvTranspose1d
 /// layout -- note the axis order differs from conv1d()'s [Cout, Cin, K]),
 /// stride/padding as in PyTorch (dilation=1, output_padding=0). Output
-/// length = (T_in-1)*stride - 2*padding + K. Tiles over Cin (the weight
-/// tensor's row dimension here) in kWeightTileRows-row chunks -- see that
-/// constant's doc. Unlike conv1d's independent-per-output-channel gather,
-/// this op scatters each input channel's contribution across multiple
-/// output positions via +=, so tiling here means summing contributions from
-/// each Cin-tile in turn into `y` (already bias-initialized once, up front)
-/// -- correct because addition is commutative/associative regardless of
-/// which ci values are processed in which pass.
+/// length = (T_in-1)*stride - 2*padding + K. Computed as a gather over the
+/// output rows (see detail::convTranspose1dTile()), split across the cores
+/// by output time.
 inline Mat convTranspose1d(const Mat& x, const WeightStore::Entry& w, const std::vector<float>& bias, int stride,
                             int padding) {
   TINYTTS_PROFILE_SCOPE(kConvTranspose1d);
-  int cin = w.shape[0], cout = w.shape[1], k = w.shape[2];
+  int cout = w.shape[1], k = w.shape[2];
   int t_out_len = (x.rows() - 1) * stride - 2 * padding + k;
   Mat y(t_out_len, cout);
-  for (int co = 0; co < cout; co++) {
-    float b = bias.empty() ? 0.0f : bias[co];
-    for (int t = 0; t < t_out_len; t++) y.at(t, co) = b;
-  }
 #ifdef TINYTTS_HAVE_TANG_AI
   if (accelerateFloatOps()) {
+    detail::initBias(y, bias);
     if (detail::convTranspose1dAccel(x, w, stride, padding, y)) return y;
-    detail::initBias(y, bias);  // the scatter below accumulates onto y
   }
 #endif
-  size_t row_size = (size_t)cout * k;
-  int num_tiles = (cin + kWeightTileRows - 1) / kWeightTileRows;
-
-  // Unlike conv1d's per-output-channel gather (independent, disjoint
-  // writes), this op's inner loop scatters read-modify-write additions
-  // into `acc` (yrows[kk][co] += ...) -- every ci tile can touch the same
-  // (t_out, co) cell, since that's the whole point of a transposed-conv
-  // scatter. Splitting the ci tile range across two workers writing into
-  // the SAME Mat would be a genuine, silent, nondeterministic lost-update
-  // race (worse than this project's earlier silent-corruption bugs,
-  // because scheduling-dependent nondeterminism could pass a sanity check
-  // on some runs and not others). So each half accumulates into its own
-  // private, zero-initialized (no bias) Mat instead, merged into the real,
-  // already-bias-initialized `y` via addInplace() once both finish.
-  auto tileRange = [&](Mat& acc, int tile0, int tile1) TINYTTS_HOT {
-    InternalVector<float> wtile;
-    wtile.resize((size_t)kWeightTileRows * row_size);
-    float* yrows[kMaxKernelSize];
-    for (int tile = tile0; tile < tile1; tile++) {
-      int ci0 = tile * kWeightTileRows;
-      int tile_rows = std::min(kWeightTileRows, cin - ci0);
-      // Decode each row in its native [cout,k] order into a small scratch
-      // buffer, then transpose into wtile as [k,cout] -- so the scatter
-      // loop below reads/writes contiguous cout-length runs for a fixed
-      // tap kk instead of a stride-k gather, mirroring conv1d()'s own
-      // weight transpose (see its doc for the same reasoning). Internal-
-      // heap-backed (InternalVector), NOT a raw stack array -- see
-      // conv1d()'s rowbuf doc for the real ESP32-S3 stack-overflow crash
-      // this class of buffer caused when it was a plain stack array on the
-      // Arduino main loopTask's much smaller stack.
-      InternalVector<float> rowbuf;
-      rowbuf.resize((size_t)kMaxRowSize);
-      for (int r = 0; r < tile_rows; r++) {
-        w.decodeRun((size_t)(ci0 + r) * row_size, row_size, rowbuf.data());
-        float* dst = wtile.data() + (size_t)r * row_size;
-        for (int kk = 0; kk < k; kk++)
-          for (int co = 0; co < cout; co++) dst[(size_t)kk * cout + co] = rowbuf[(size_t)co * k + kk];
-      }
-
-      for (int ti = 0; ti < x.rows(); ti++) {
-        const float* xr = x.row(ti);
-        for (int kk = 0; kk < k; kk++) {
-          int t_out = ti * stride - padding + kk;
-          yrows[kk] = (t_out < 0 || t_out >= t_out_len) ? nullptr : acc.row(t_out);
-        }
-        for (int r = 0; r < tile_rows; r++) {
-          int ci = ci0 + r;
-          float xv = xr[ci];
-          const float* wrow = wtile.data() + (size_t)r * row_size;  // [k, cout], transposed+contiguous
-          // This op scatters (yrows[kk][co] += xv*w[co,kk]), unlike
-          // conv1d's gather, so there's no single dot-product primitive for
-          // it -- but with wrow transposed above, a fixed tap kk's cout
-          // values ARE now contiguous, same as conv1d()'s fused dot. esp-dsp
-          // has no float32 multiply-accumulate op though (checked the
-          // vendored source directly, same way the dotprod
-          // overwrite-vs-accumulate bug was found -- not trusting doc
-          // comments alone this time), so esp32 gets no dedicated SIMD path
-          // here: an earlier two-call mulc()+add() version (real esp-dsp
-          // SIMD, but writing/re-reading a full `scaled[cout]` scratch
-          // buffer through memory between the two calls) measured as a wash
-          // against a plain scalar loop (~41.06s vs. ~40.75s, see
-          // docs/performance.md) -- removed rather than kept as dead-weight
-          // complexity for no real gain.
-#if defined(TINYTTS_HAVE_NEON)
-          for (int kk = 0; kk < k; kk++) {
-            if (!yrows[kk]) continue;
-            detail::neonMla(yrows[kk], wrow + (size_t)kk * cout, cout, xv);
-          }
-#else
-          for (int kk = 0; kk < k; kk++) {
-            if (!yrows[kk]) continue;
-            const float* wk = wrow + (size_t)kk * cout;
-            for (int co = 0; co < cout; co++) yrows[kk][co] += xv * wk[co];
-          }
-#endif
-        }
-      }
-    }
-  };
-
-#ifdef TINYTTS_HAVE_TASK
-  TileSplitter& splitter = sharedSplitter();
-  int n = splitter.participantsFor(num_tiles);
-  if (n > 1) {
-    // One private, zero-initialized (no bias -- Mat's ctor fills with
-    // 0.0f by default) accumulator per participant, indexed by the
-    // `participant` TileSplitter hands to the callback -- see this
-    // function's own doc above for why a shared accumulator would race.
-    std::vector<Mat> accs;
-    accs.reserve(n);
-    for (int i = 0; i < n; i++) accs.emplace_back(t_out_len, cout);
-    splitter.run(num_tiles,
-                 [&](int tile0, int tile1, int participant) { tileRange(accs[participant], tile0, tile1); });
-    for (int i = 0; i < n; i++) addInplace(y, accs[i]);
-    return y;
-  }
-#endif
-  tileRange(y, 0, num_tiles);
+  if (cout >= 8)
+    detail::convTranspose1dFloat<8>(x, w, bias, stride, padding, y);
+  else if (cout >= 4)
+    detail::convTranspose1dFloat<4>(x, w, bias, stride, padding, y);
+  else
+    detail::convTranspose1dFloat<2>(x, w, bias, stride, padding, y);
   return y;
 }
 
@@ -1247,17 +1398,40 @@ inline void addInplace(Mat& a, const Mat& b) {
   for (size_t i = 0; i < a.data().size(); i++) a.data()[i] += b.data()[i];
 }
 
+/// e^x for x <= 0 (0 below about -87), relative error ~2e-7: 2^(x*log2 e)
+/// split into 2^n (built in the exponent bits) and 2^f, |f| <= 0.5, by
+/// Cephes' exp2f polynomial. Attention's softmax calls exp ~400k times per
+/// utterance, and std::exp is a software routine of several hundred cycles
+/// on the ESP32-S3; this is a dozen float operations.
+TINYTTS_HOT inline float expNonPositive(float x) {
+  float y = x * 1.44269504f;
+  if (y < -126.0f) return 0.0f;
+  int n = (int)(y - 0.5f);  // round to nearest (y <= 0)
+  float f = y - (float)n;
+  float p = 1.535336188319500e-4f;
+  p = p * f + 1.339887440266574e-3f;
+  p = p * f + 9.618437357674640e-3f;
+  p = p * f + 5.550332471162809e-2f;
+  p = p * f + 2.402264791363012e-1f;
+  p = p * f + 6.931472028550421e-1f;
+  p = p * f + 1.0f;
+  return p * detail::bitsFloat((uint32_t)(n + 127) << 23);
+}
+
 TINYTTS_HOT inline void softmaxInplace(float* row, int n) {
   TINYTTS_PROFILE_SCOPE(kElementwise);
   float mx = row[0];
   for (int i = 1; i < n; i++) mx = std::max(mx, row[i]);
   float sum = 0.0f;
   for (int i = 0; i < n; i++) {
-    row[i] = std::exp(row[i] - mx);
+    row[i] = expNonPositive(row[i] - mx);
     sum += row[i];
   }
-  for (int i = 0; i < n; i++) row[i] /= sum;
+  float inv = 1.0f / sum;
+  for (int i = 0; i < n; i++) row[i] *= inv;
 }
 
 }  // namespace ops
 }  // namespace tinytts
+
+#pragma GCC pop_options

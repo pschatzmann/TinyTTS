@@ -8,3 +8,6 @@ There's no Arduino dependency in that path, so use the portable API instead of t
 `Print`/`File` conveniences: `setWeights(data, len)`/`setDictionary(data, len)` and
 `begin(const AudioChunkFn&)` (see `TinyTTS.h`) -- the same calls this project's own host
 tests use.
+
+To use both cores, add arduino-audio-tools' `src/` to the include path: `TileSplitter`
+finds its `Task` with `__has_include` and otherwise runs everything on the calling core.

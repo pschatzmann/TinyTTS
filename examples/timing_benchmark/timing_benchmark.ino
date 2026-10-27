@@ -25,6 +25,12 @@
  * length and real-time factor, so the two are directly comparable.
  */
 // #define TINYTTS_BENCH_16K
+// Dual-core: TileSplitter only gets its second core when arduino-audio-tools
+// is part of the build, and arduino-cli adds a library only for an #include
+// of one of its top-level headers (TinyTTS's own __has_include check doesn't
+// count). The real examples include AudioTools.h anyway; without this line
+// the benchmark ran on one core.
+#include "AudioToolsConfig.h"
 #include "TinyTTS.h"
 #ifdef TINYTTS_BENCH_16K
 #include "TinyTTS/data/ljspeech16k_weights_data.h"
@@ -74,6 +80,9 @@ void setup() {
 
 #ifdef ESP32
   Serial.printf("PSRAM after begin(): %u bytes free of %u\n", ESP.getFreePsram(), ESP.getPsramSize());
+  Serial.printf("Internal RAM after begin(): %u bytes free, largest block %u\n",
+                (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+                (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
 #endif
   Serial.print("Model sample rate: ");
   Serial.print(tts.getAudioSampleRate());
@@ -96,5 +105,8 @@ void loop() {
   Serial.print(" ms of audio -> ");
   Serial.print(audio_ms ? (float)ms / audio_ms : 0.0f, 1);
   Serial.println("x real time");
+#ifdef ESP32
+  Serial.printf("lowest free internal RAM: %u bytes\n", (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+#endif
   delay(2000);  // matches tts_i2s_output's own pattern -- avoids a task-watchdog reset on repeated back-to-back calls
 }

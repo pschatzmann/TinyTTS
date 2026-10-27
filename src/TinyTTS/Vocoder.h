@@ -83,17 +83,13 @@ class Vocoder {
       ops::leakyReluInplace(x, 0.1f);
       x = ops::convTranspose1d(x, *ups_[i].weight, ups_[i].bias, ups_[i].stride, ups_[i].padding);
 
-      Mat xs;
-      for (int j = 0; j < kNumKernels; j++) {
-        Mat r = resblockForward(resblocks_[i * kNumKernels + j], x);
-        if (j == 0) {
-          xs = std::move(r);
-        } else {
-          ops::addInplace(xs, r);
-        }
-      }
-      for (auto& v : xs.data()) v /= (float)kNumKernels;
-      x = std::move(xs);
+      // The three resblocks' outputs are averaged straight into `sum`;
+      // h/xc/ac are their scratch buffers, reused across the residual pairs
+      // (five stage-sized buffers in all, the same as before the fusion).
+      Mat sum(x.rows(), x.cols()), h(x.rows(), x.cols()), xc(x.rows(), x.cols()), ac(x.rows(), x.cols());
+      for (int j = 0; j < kNumKernels; j++)
+        resblockForward(resblocks_[i * kNumKernels + j], x, j == 0, h, xc, ac, sum);
+      x = std::move(sum);
     }
 
     ops::leakyReluInplace(x, 0.01f);  // default F.leaky_relu() slope
@@ -126,20 +122,41 @@ class Vocoder {
     std::vector<float> convs2_b[3];
   };
 
-  // Matches ConvResBlock.forward(): 3 (conv1(dilated) -> LeakyReLU ->
-  // conv2(dilation=1)) residual pairs, no mask (single unpadded utterance).
-  TINYTTS_HOT static Mat resblockForward(const ResBlockWeights& rb, const Mat& x_in) {
-    Mat x = x_in;
+  // Matches ConvResBlock.forward(): 3 (LeakyReLU -> conv1(dilated) ->
+  // LeakyReLU -> conv2(dilation=1)) residual pairs, no mask (single
+  // unpadded utterance), with the result divided by kNumKernels and added
+  // to `sum` (overwriting it when `first`). Every LeakyReLU after the
+  // first, the residual adds and the sum are fused into the convs' output
+  // (ops::ConvOut), so no pass over the activations in PSRAM is spent on
+  // them; h/xc/ac are scratch buffers shaped like x.
+  TINYTTS_HOT static void resblockForward(const ResBlockWeights& rb, const Mat& x, bool first, Mat& h, Mat& xc,
+                                          Mat& ac, Mat& sum) {
+    // ac = LeakyReLU(x), one pass
+    const float* xs = x.data().data();
+    float* as = ac.data().data();
+    for (size_t i = 0; i < x.data().size(); i++) as[i] = xs[i] < 0.0f ? xs[i] * 0.1f : xs[i];
+    const Mat* res = &x;   // this pair's residual input
+    const Mat* act = &ac;  // LeakyReLU(*res); conv1 reads it before conv2 overwrites it
     for (int c = 0; c < 3; c++) {
-      Mat xt = x;
-      ops::leakyReluInplace(xt, 0.1f);
-      xt = ops::conv1d(xt, *rb.convs1[c], rb.convs1_b[c], kDilations[c]);
-      ops::leakyReluInplace(xt, 0.1f);
-      xt = ops::conv1d(xt, *rb.convs2[c], rb.convs2_b[c], /*dilation=*/1);
-      ops::addInplace(xt, x);
-      x = std::move(xt);
+      ops::ConvOut o1;
+      o1.slope = 0.1f;
+      o1.into = &h;
+      ops::conv1d(*act, *rb.convs1[c], rb.convs1_b[c], kDilations[c], o1);
+      ops::ConvOut o2;
+      o2.residual = res;
+      if (c < 2) {
+        o2.into = &xc;  // may be *res itself: each element is read before it's written
+        o2.leaky = &ac;
+        o2.leaky_slope = 0.1f;
+      } else {
+        o2.sum = &sum;
+        o2.sum_scale = 1.0f / kNumKernels;
+        o2.sum_init = first;
+      }
+      ops::conv1d(h, *rb.convs2[c], rb.convs2_b[c], /*dilation=*/1, o2);
+      res = &xc;
+      act = &ac;
     }
-    return x;
   }
 
   const WeightStore::Entry* conv_pre_w_ = nullptr;

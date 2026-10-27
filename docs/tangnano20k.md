@@ -98,6 +98,13 @@ in `Ops.h`/`Attention.h` address that:
 - **Attention's relative-position terms** are only computed within the trained window
   (+-4 frames), where the embeddings are non-zero. This one is exact and applies to every
   platform: about half of attention's work for long inputs was multiplying by zero.
+- **`TINYTTS_SMALL_CODE`** (set automatically on this board): the ESP32 speedups of
+  October 2026 (`docs/performance.md`, "Kernels for small channel counts") compile the hot
+  code with `-O3` and instantiate unrolled float kernels per input-channel count. Here that
+  would only add code to the SRAM, without an FPU to gain from it, so it is skipped. The
+  reworked float kernels, the fused decoder resblocks and `convTranspose1d()`'s CPU gather
+  replace the old CPU loops here too; they compile for this board but have not been run on
+  it yet -- the numbers below are from before.
 
 ## Profiling
 

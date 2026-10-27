@@ -13,7 +13,9 @@ to the desktop build, and vice versa.
   the chip name alone.
 - **Board settings**: whichever PSRAM mode matches your module (e.g. `PSRAM=opi`) is
   required regardless of how you load model data. If native-USB Serial doesn't work on your
-  board out of the box, check whether it needs a USB-mode board setting. If you compile the
+  board out of the box, check whether it needs a USB-mode board setting; through a USB-UART
+  bridge (e.g. a CH343, "USB Single Serial") use `CDCOnBoot=default`, so `Serial` is UART0.
+  The ESP32-P4 also needs `ChipVariant=postv3` for v3.x silicon. If you compile the
   example model data into flash, size the partition scheme to fit it (see the
   `partitions.csv` shipped alongside `examples/tts_i2s_output/` for a worked example, and
   adapt it for your own flash size).
@@ -21,11 +23,17 @@ to the desktop build, and vice versa.
   (for `I2SStream`/audio output — `TinyTTS` itself only needs a plain Arduino `Print`, so any
   audio-tools output class works, or your own `Print` implementation). No inference-runtime
   library (TFLite Micro or otherwise) is needed -- every model stage is hand-written C++.
-- **No extra step needed for the ESP32-S3/P4 SIMD speedup.** Float32 SIMD comes from the
-  Arduino-ESP32 core's own bundled `esp-dsp` component (~3.3.x+ cores ship one) —
-  `Ops.h` detects it via `__has_include` and falls back to a plain scalar loop on
-  non-ESP32/host builds or older cores; see `docs/performance.md` for the measured
-  difference (a real ~1.5-2x on the affected ops). INT8 SIMD (the decoder-precision
+- **Both cores need audio-tools in the build.** `TileSplitter` gets its second core from
+  audio-tools' `Task`, detected with `__has_include`. arduino-cli only adds a library for an
+  `#include` of one of its top-level headers, so the sketch has to include one (the
+  examples include `AudioTools.h`; `examples/timing_benchmark` includes
+  `AudioToolsConfig.h` for just that). An ESP-IDF build needs audio-tools' `src/` on the
+  include path. Without it everything still works, on one core.
+- **No build-setting changes needed for speed.** `Ops.h`, `Attention.h` and
+  `DictionaryModel.h` compile their hot code with `-O3` themselves, whatever the sketch's
+  optimization level (`docs/performance.md`); the decoder's float32 kernels are plain C++.
+  `linear()` uses the Arduino-ESP32 core's own bundled `esp-dsp` dot product (~3.3.x+
+  cores ship one), detected via `__has_include`, with a plain loop elsewhere. INT8 SIMD (the decoder-precision
   prototype, see `docs/performance.md`) is genuinely vendored — the core doesn't provide
   it — directly inside this library's own `src/int8-dotprod/` tree, so Arduino picks it
   up automatically like any other TinyTTS header, nothing to install separately; see
@@ -40,11 +48,12 @@ to the desktop build, and vice versa.
 
 **Flash.** The model data is 4.21 MB with the recommended slimmed dictionary + neural G2P
 model, or 5.51 MB with the full dictionary alone (`docs/model-data.md`). With the data
-compiled in, the `timing_benchmark` image measured **4.54 MB** on ESP32-P4 (slimmed + G2P,
-`-Os`), so TinyTTS's code plus the Arduino core and arduino-audio-tools add only ~0.3 MB. The
+compiled in, the `timing_benchmark` image measured **4.71 MB** on ESP32-P4 and 4.64 MB on
+ESP32-S3 (slimmed + G2P, `-Os`), so TinyTTS's code plus the Arduino core and
+arduino-audio-tools add only ~0.4-0.5 MB. The
 stock ESP32 partition schemes have no app partition that big, so use a custom one (see the
 `partitions.csv` in the examples, sized for 16 MB flash; an 8 MB module needs a smaller
-`factory` partition of at least ~4.7 MB, or ~6 MB for the full dictionary). Loading the
+`factory` partition of at least ~4.8 MB, or ~6.1 MB for the full dictionary). Loading the
 data from LittleFS/FFat instead doesn't save flash, it only moves the data to the file
 system. Only an SD card takes it off the internal flash.
 
@@ -87,9 +96,12 @@ module then has room for only about 1-1.5 s of audio per call ("Hello world!" is
 makes the same text longer, so it needs more memory too. A model trained at a lower sample
 rate (`docs/training.md`) needs less per second of audio; that hasn't been measured.
 
-**Internal RAM** use is small: weight tiles of at most 16 KB, a few small scratch buffers,
-and a 16 KB stack per worker task with `setNumWorkers(2)`. The large buffers all go to
-PSRAM.
+**Internal RAM** use is small: decoded weight tiles, one shared weight cache of at most
+32 KB (only used when the largest free internal block leaves 64 KB over), a few small
+scratch buffers, and a 16 KB stack per worker task with `setNumWorkers(2)`. The large
+buffers all go to PSRAM. Measured with `examples/timing_benchmark`: 222 KB free after
+`begin()` and 132 KB lowest during synthesis on the ESP32-S3; 442 KB and 352 KB on the
+ESP32-P4.
 
 Building as a plain ESP-IDF component (no Arduino dependency) is also supported -- see
 `docs/esp-idf.md`. For model data sizes and how to wire weights/dictionary buffers up, see

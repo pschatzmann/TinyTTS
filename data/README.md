@@ -14,9 +14,9 @@ the header, whichever suits your board (see `docs/model-data.md`).
 | `ljspeech16k_weights.bin` | 16000 Hz | LJSpeech (female) | 2.07 MB | fine-tuned with `research/training/` (step 40,000), see `docs/training.md` |
 
 The output sample rate is stored in the weights file itself. Read `tts.getAudioSampleRate()`
-**after** `tts.begin()` to configure your audio output. On an ESP32-S3,
-`ljspeech16k_weights.bin` synthesizes about 2.2 times faster than `default_weights.bin`; see
-the README's timing table.
+**after** `tts.begin()` to configure your audio output. `ljspeech16k_weights.bin`
+synthesizes "Hello world!" in about half the time of `default_weights.bin` (ESP32-S3: 4.6 s
+vs. 8.9 s, ESP32-P4: 2.2 s vs. 4.1 s); see the README's timing table.
 
 ## Dictionary and G2P data (English, shared by all weights)
 

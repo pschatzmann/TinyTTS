@@ -1,6 +1,6 @@
 # Performance: real-hardware optimization history
 
-How synthesis went from ~7.3 minutes to ~34 seconds for "Hello world!" on a real ESP32-S3
+How synthesis went from ~7.3 minutes to ~8.9 seconds for "Hello world!" on a real ESP32-S3
 (8MB PSRAM), and what didn't work and why. Every number here is from actual flashed
 hardware, not a simulation or estimate, unless explicitly marked as a projection. For
 work that's genuinely not started yet, see `docs/potential-improvements.md` instead --
@@ -15,7 +15,9 @@ this document only covers what's already been implemented and measured.
 | + ESP32-P4 instead of S3 | 28.4 s (~1.66x more, S3 still in use elsewhere below) |
 | + `-O2` instead of the Arduino default `-Os` | ~15% faster, no code change |
 | + dual-core (`setNumWorkers(2)`) | ~1.21x more, after fixing a core-pinning bug |
-| + weight-tile transpose (fused, unstrided SIMD dot product) | **34.1 s** (~1.46x more) |
+| + weight-tile transpose (fused, unstrided SIMD dot product) | 34.1 s (~1.46x more) |
+| + register-blocked conv kernels, time split, fused resblocks, faster attention, `-O3` pragma | **8.9 s** (28.1 s -> 8.9 s, ~3.2x, see "Kernels for small channel counts" below) |
+| the same on the ESP32-P4 | **4.1 s** (16.35 s -> 4.1 s, ~4.0x; 2.8x slower than real time) |
 | INT8 activations (prototype, opt-in) | still ~1.68x *slower* than fused float32 on `decoder` -- not a win yet |
 | + fusing INT8 activations the same way (per-window quant) | reverted -- slower AND lower quality |
 | DMA-prefetching weight tiles | reverted -- silently corrupted data |
@@ -165,7 +167,7 @@ Combined with the 16kHz retraining projection in `docs/potential-improvements.md
 an estimate on top of a real measurement -- `research/training/` can now train a 16kHz
 model, see `docs/training.md`, but none has been timed on a microcontroller yet): **P4 @
 16kHz projected ~11 s**, vs. the S3 @ 44.1kHz 47.1s of the same optimization stage --
-about 4.3x faster.
+about 4.3x faster. (Measured since, after the kernel rework below: P4 @ 16 kHz 2.2 s.)
 
 ## Cross-platform: Raspberry Pi (desktop CLI, measured)
 
@@ -262,12 +264,15 @@ footprint. The flash-size cost of either is negligible either way (`-O2`/`-O3` a
 building a sketch that embeds TinyTTS, for a real ~15% speedup at essentially no cost.
 This isn't board-specific -- the same `-Os` default and the same reasoning apply to the
 ESP32-S3 numbers throughout this document too, though the exact percentage wasn't
-independently re-measured there.
+independently re-measured there. (No longer needed: the hot code now sets `-O3` itself,
+see "Kernels for small channel counts" below.)
 
 ## Dual-core (`TileSplitter`)
 
 **Status: implemented, measured on real hardware. Result: ~1.21x**, after fixing a
-genuine core-pinning bug the first measurement pass caught.
+genuine core-pinning bug the first measurement pass caught. (Superseded: splitting by
+time instead of by channel tile now keeps both cores busy in every decoder stage, see
+"Kernels for small channel counts" below.)
 
 `conv1d()`/`convTranspose1d()` split their output/input-channel tiles across a second
 FreeRTOS task pinned to the other core, opt-in via `TinyTTS::setNumWorkers(2)` (see
@@ -491,7 +496,8 @@ reverted rather than kept as an opt-in variant.
 > document otherwise warns about. The new per-window quantize buffer was a plain
 > `int8_t buf[kMaxRowSize]` stack array, same pattern conv1d()'s float32 fusion already
 > used successfully -- but `conv1d()`'s tile lambda can run directly on the *calling*
-> thread rather than always on `TileSplitter`'s dedicated 16KB worker-task stack, and the
+> thread rather than always on `TileSplitter`'s dedicated worker-task stack (meant to be
+> 16KB, actually 4KB at the time -- see "Kernels for small channel counts"), and the
 > calling thread here was the Arduino main `loopTask`, whose own default stack is much
 > smaller and already mostly spent by the rest of the synthesis call chain before
 > `conv1d()` even runs. Fixed (independently of the fusion revert above) by moving these
@@ -543,6 +549,155 @@ single core, so `--threads` doesn't help (16 kHz model: 3.39 s vocoder, 4.04 s t
 both on the TPU, the remaining CPU stages (G2P, encoder, duration predictor: ~135 ms) are
 about half of the synthesis time. Accuracy on the board matches TPU-MLIR's simulator (22 dB
 waveform SNR for the decoder vs. the CPU output). See `docs/milkv-duo.md`.
+
+## Kernels for small channel counts (October 2026)
+
+**Status: implemented, measured on real ESP32-S3 hardware. Result: 28.1 s -> 8.9 s total
+for "Hello world!" (~3.2x), decoder 25.0 s -> 7.0 s; the 16 kHz voice 15.3 s -> 4.6 s.** This was item 1 of
+`docs/potential-improvements.md`, using what TinySTT had learned on the same chips.
+
+### Baseline, and a benchmark that ran on one core
+
+`examples/timing_benchmark` turned out to run on **one core**: `TileSplitter` only gets
+its second core when arduino-audio-tools is part of the build, and arduino-cli adds a
+library only for an `#include` of one of its top-level headers -- TinyTTS's own
+`__has_include` check doesn't count. The real examples include `AudioTools.h` and so got
+both cores; the benchmark now includes `AudioToolsConfig.h` too. Both baselines, same
+board (ESP32-S3 rev 0.2, 8 MB embedded PSRAM, USB-UART bridge so `CDCOnBoot=default`),
+Arduino-ESP32 3.3.12, default `-Os`:
+
+| | g2p | encoder | dur. pred. | flow | decoder | total |
+|---|---:|---:|---:|---:|---:|---:|
+| 1 core (benchmark as it was) | 410 | 109 | 233 | 3,232 | 29,872 | 33,869 ms |
+| 2 cores | 409 | 79 | 128 | 2,492 | 24,957 | **28,078 ms** |
+
+### Why the decoder was slow
+
+The decoder's channel count halves at every upsample stage while the sequence grows
+(32 channels at 1,024 samples down to 2 at 65,536). The old `conv1d()` made one
+`dsps_dotprod_f32` call per output value -- about 10 M calls, many only 6-24 elements long
+-- plus one `memcpy` per tap to gather the window, and split the cores by 8-channel tiles,
+so the stages with 8 or fewer channels used one core. About 650 M multiply-adds ran at
+~21 M/s on two cores.
+
+### What changed, step by step (2 cores, ms)
+
+| Step | flow | decoder | total |
+|---|---:|---:|---:|
+| Baseline | 2,492 | 24,957 | 28,078 |
+| Register-blocked float kernel, split by time (at `-Os`) | 2,656 | 14,702 | 18,072 |
+| + `#pragma GCC optimize("O3")` in `Ops.h` | 2,232 | 10,708 | 13,610 |
+| + fused resblocks, weights decoded once, compile-time Cin, gather `convTranspose1d`, worker stack fix | 2,174 | 6,748 | 9,560 |
+| + attention rows split across the cores | 2,018 | 6,743 | 9,399 |
+| + polynomial `exp` in softmax | 1,818 | 6,744 | 9,191 |
+| + register-blocked attention, `-O3` in `Attention.h` and `DictionaryModel.h` | 1,419 | 6,809 | 8,645 |
+| + one stage-sized buffer fewer (PSRAM peak as before, see "Fused resblocks") | 1,420 | 7,042 | **8,879** |
+
+The rows from the fused resblocks to the polynomial `exp` were measured with
+`-DTINYTTS_PROFILE` (a few ms of its own); the last two rows are the plain benchmark,
+reproduced to the millisecond over two runs.
+
+The 16 kHz voice (`TINYTTS_BENCH_16K`, 1.17 s of audio) on the same board: 15.3 s before
+(README, measured with the code before this section), **4,562 ms** after (g2p 228,
+encoder 62, duration predictor 114, flow 719, decoder 3,430 ms) -- 3.9x slower than real
+time, against 6.0x for the 44.1 kHz voice.
+
+- **Register-blocked kernel** (`ops::detail::conv1dTiles()`): 8 accumulators in registers
+  (4 channels x 2 timesteps, or 2 x 4, or 1 x 8 for the narrowest layers), weights in
+  internal RAM as `[k][cin][CO]`, so each loaded value feeds several multiply-adds. The
+  generated inner loop is a zero-overhead hardware loop of 6 loads and 8 `madd.s` per 8
+  multiply-adds, with no spills. The input channel count is a template parameter for
+  2/4/8/16/32 so that loop is fully unrolled.
+- **Split by time**, not by channel tile, for inputs of 512 or more timesteps; shorter ones
+  (encoder, duration predictor, flow) keep splitting by channel tiles, since splitting
+  ~20 timesteps makes both cores decode all the weights (that alone made the duration
+  predictor slower, 128 -> 198 ms, before the rule was added). Weights up to 32 KB are
+  decoded once into internal RAM and shared, so each conv reads its input once.
+- **`-O3` for the hot code**, whatever the sketch's optimization level: `Ops.h`,
+  `Attention.h` and `DictionaryModel.h` are wrapped in `#pragma GCC push_options` /
+  `optimize("O3")`, as in TinySTT. Arduino users no longer need
+  `compiler.optimization_flags=-O2` to get it. The kernel step alone went from 14.7 s to
+  10.7 s with it; the neural G2P from 400 to 228 ms. Not on the Tang Nano 20K
+  (`TINYTTS_SMALL_CODE`, set automatically there): it has no FPU, and the unrolled
+  variants would only add code; there the kernels use a runtime channel count.
+- **Fused resblocks** (`ops::ConvOut`): conv1 writes LeakyReLU(result), conv2 adds the
+  residual in place and writes the next pair's LeakyReLU'd input, and the third pair adds
+  1/3 of its result straight into the stage sum. Once the arithmetic was fast, the
+  narrow stages were bound by PSRAM traffic (~11 passes over a 512 KB tensor per residual
+  pair before, 6 now). A first version kept a sixth stage-sized buffer (LeakyReLU(x),
+  shared by the three resblocks), which raised the peak working memory by ~19%; each
+  resblock now recomputes it into its own scratch buffer, so the peak is the same as
+  before (checked with a heap counter on the host build: 2.58 MB for "Hello world!",
+  26.5 MB for a 15 s sentence, both versions). That costs 2.7% on the ESP32-S3 (8.65 s ->
+  8.88 s) and 3.6% on the ESP32-P4.
+- **`convTranspose1d()` as a gather**: output row `to` only receives taps
+  `kk = (to+padding) % stride + m*stride`, so it is computed per output row with the same
+  kind of kernel and split by time -- 1,305 ms -> 292 ms.
+- **Attention**: rows split across the cores, scores four key rows at a time (four
+  independent sums), values with eight channels in registers, read along the rows of v.
+  A flow attention call took 111 ms on one core and 72 ms on two before the blocking
+  (both at `-Os`); attention in total went from 1,261 ms to 502 ms (profiled).
+- **Softmax `exp`**: newlib's `expf` is a software routine of several hundred cycles on
+  the S3, and attention calls it ~400k times per utterance. `ops::expNonPositive()` uses
+  Cephes' `exp2f` polynomial (relative error ~2e-7); attention time 1,107 -> 906 ms.
+
+Final per-stage profile of the decoder (`-DTINYTTS_PROFILE` plus temporary per-stage
+timing, since removed):
+
+| Upsample stage | Channels | Samples | Resblock MACs | Resblock time | Rate |
+|---|---:|---:|---:|---:|---:|
+| 0 | 32 | 1,024 | 132 M | 949 ms | 139 M/s |
+| 1 | 16 | 8,192 | 264 M | 2,124 ms | 124 M/s |
+| 2 | 8 | 16,384 | 132 M | 1,319 ms | 100 M/s |
+| 3 | 4 | 32,768 | 66 M | 1,040 ms | 63 M/s |
+| 4 | 2 | 65,536 | 33 M | 815 ms | 40 M/s |
+
+Stages 0-1 are close to compute-bound; stages 3-4 are still bound by PSRAM (stage 4 moves
+~28 MB in ~0.8 s). Internal RAM: 222 KB free after `begin()`, lowest 132 KB during
+synthesis.
+
+### Correctness
+
+Desktop: the output matches the previous code to 88.8 dB SNR (at most 1 LSB of 16-bit
+audio difference -- float summation order) with 1, 2 and 4 threads; all host tests pass;
+AddressSanitizer is clean with 1 and 4 threads, float32 and INT8. The INT8-activation
+path is not bit-comparable (its per-row quantization amplifies last-bit differences; the
+old code already differs by 48.5 dB between 1 and 2 threads), but stays as far from
+float32 as before (20.0 vs 19.9 dB). On the board `t_y=128` holds on every build.
+
+> **Bug found here**: `TileSplitter` asked for a stack of "4096 words", and the docs
+> describe a 16 KB worker stack -- but audio-tools' `Task` passes that number straight to
+> `xTaskCreatePinnedToCore`, which on ESP32 takes **bytes**. The worker had a 4 KB stack
+> all along. The unrolled Cin=32 kernel overflowed it: a "Cache error / MMU entry fault"
+> panic in the encoder, invisible on the desktop and under AddressSanitizer. Fixed in
+> `TileSplitter::stackDepth()`.
+
+### ESP32-P4 (measured)
+
+Same benchmark on an ESP32-P4 rev 3.2 (32 MB flash, USB-UART bridge, so
+`CDCOnBoot=default`; FQBN `esp32:esp32:esp32p4:ChipVariant=postv3,PSRAM=enabled,FlashSize=32M,PartitionScheme=custom,CDCOnBoot=default`),
+both cores, default `-Os`. The baseline is the previous library code with the new
+benchmark sketch, so it uses both cores too -- it is much faster than the older 28.4 s
+P4 number above, which predates the weight-tile transpose:
+
+| | g2p | encoder | dur. pred. | flow | decoder | total |
+|---|---:|---:|---:|---:|---:|---:|
+| Before | 253 | 42 | 68 | 1,301 | 14,684 | 16,353 ms |
+| After | 214 | 29 | 38 | 533 | 3,300 | **4,118 ms** |
+| 16 kHz voice, after (1.17 s of audio) | 215 | 29 | 38 | 304 | 1,627 | 2,215 ms (1.9x real time) |
+
+4.0x overall, 4.4x on the decoder -- more than on the S3, consistent with TinySTT's
+finding that PSRAM costs the P4 much less: the narrow stages are less memory-bound there.
+Profiled (with the earlier sixth buffer, 4.0 s total), `conv1d` is 3.07 s of the 4.0 s
+(~650 M multiply-adds at ~215 M/s on two cores,
+~3.7 cycles each per core); attention 133 ms, `convTranspose1d` 167 ms, linear 136 ms.
+Internal RAM: 442 KB free after `begin()`, lowest 352 KB. `t_y=128` holds.
+
+### Tried and reverted: blocking handoff in `TileSplitter`
+
+Waking the worker and the caller with FreeRTOS binary semaphores instead of polling with
+`delay(1)` saved ~35 ms in the flow and encoder, but the decoder got ~250 ms slower (8.65 s
+-> 8.87 s total), reproducibly. Not investigated further; reverted.
 
 ## What was tried and didn't work (or wasn't worth it)
 

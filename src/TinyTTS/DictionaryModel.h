@@ -7,6 +7,13 @@
 
 #include "TinyTTS/Profile.h"
 
+// -O3 even in -Os sketch builds, like Ops.h (the GRU's loops are the whole
+// neural G2P cost); restored at the end of the file.
+#pragma GCC push_options
+#if !defined(TINYTTS_SMALL_CODE) && !defined(ARDUINO_ARCH_TANGNANO20K)  // see Ops.h
+#pragma GCC optimize("O3")
+#endif
+
 namespace tinytts {
 
 /**
@@ -224,3 +231,5 @@ class DictionaryModel {
 };
 
 }  // namespace tinytts
+
+#pragma GCC pop_options

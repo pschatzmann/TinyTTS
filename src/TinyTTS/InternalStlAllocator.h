@@ -75,7 +75,7 @@ struct InternalStlAllocator {
 /// A `std::vector<T>` guaranteed to live in internal RAM (not PSRAM) on
 /// ESP32 -- for small, hot, reused-every-call scratch buffers where
 /// round-trips to external PSRAM would defeat the purpose of caching them
-/// at all (see Ops.h's conv1d()/convTranspose1d() weight cache).
+/// at all (see Ops.h's conv1d()/convTranspose1d() weight tiles).
 template <typename T>
 using InternalVector = std::vector<T, InternalStlAllocator<T>>;
 

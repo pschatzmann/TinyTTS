@@ -65,13 +65,11 @@ cmake --install build --prefix "$HOME/.local"
 
 ### Combining with dual-core (`TileSplitter`)
 
-`-DTINYTTS_BUILD_DESKTOP_MAIN=ON` alone gets you a working `tinytts` binary, single-core.
-To also exercise the parallel decoder path (see `docs/performance.md`'s dual-core section)
-add `-DTINYTTS_BUILD_PARALLEL_OPS=ON` at configure time -- this is what makes `--threads`
-(below) actually split work across more than one thread; without it, `--threads` is silently
-a no-op (the underlying `conv1d()`/`convTranspose1d()` fall back to a single-threaded loop
-when `arduino-audio-tools`' `Task` support isn't compiled in -- see `Ops.h`'s
-`TINYTTS_HAVE_TASK` gate).
+The `tinytts` binary always has the parallel path: `desktop/CMakeLists.txt` defines
+`TINYTTS_DESKTOP_TASK`, so `--threads` (below) splits `conv1d()`, `convTranspose1d()` and
+the attention across that many threads. `-DTINYTTS_BUILD_PARALLEL_OPS=ON` does the same
+for the host test target (`test_main`); without it the tests run single-threaded (see
+`Ops.h`'s `TINYTTS_HAVE_TASK` gate).
 
 ```sh
 cmake -S . -B build -DTINYTTS_BUILD_DESKTOP_MAIN=ON -DTINYTTS_BUILD_PARALLEL_OPS=ON
@@ -103,8 +101,8 @@ Voice tuning:
   --noise-scale VALUE   default 0.667
   --length-scale VALUE  default 1.0 (speaking rate; >1 slower, <1 faster)
   --speaker ID          default 0
-  --threads N           worker count for the decoder's parallel conv loops, default 2
-                        (needs -DTINYTTS_BUILD_PARALLEL_OPS=ON -- see above)
+  --threads N           worker count for the decoder's parallel conv loops,
+                        default 2 (this machine has 4 hardware threads)
   --full-dict           Use the full CMU dictionary instead of the slimmed one (still
                         paired with the neural G2P fallback) -- see docs/model-data.md
                         for why slimmed+G2P is the recommended default even so.

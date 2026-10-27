@@ -4,8 +4,8 @@
 
 | Platform | Status | "Hello world!" (1.49s of audio) |
 |---|---|---:|
-| ESP32-S3 (Arduino / ESP-IDF) | Runs on the board, tested and tuned | ~34.1 s (~23x slower than real time) |
-| ESP32-P4 (Arduino / ESP-IDF) | Runs on the board | ~28.4 s (~19x slower than real time) |
+| ESP32-S3 (Arduino / ESP-IDF) | Runs on the board, tested and tuned | ~8.9 s (~6.0x slower than real time); 16 kHz voice ~3.9x |
+| ESP32-P4 (Arduino / ESP-IDF) | Runs on the board, tested and tuned | ~4.1 s (~2.8x slower than real time); 16 kHz voice ~1.9x |
 | Sipeed Tang Nano 20K (`docs/tangnano20k.md`) | Runs on the board, with the FPGA INT8 accelerator | ~34 min (~1,400x slower than real time) |
 | Raspberry Pi Zero W / Pi 4 (desktop CLI) | Runs | ~15.7 s / ~1.55 s |
 | Raspberry Pi Zero W, flow and decoder on the GPU (`--qpu`, `docs/rpi-zero-gpu.md`) | Runs on the board | ~0.58 s synthesis (1.0 s with startup) -- faster than real time |
@@ -14,18 +14,24 @@
 | Milk-V Duo 256M, flow and decoder on the TPU (`docs/milkv-duo.md`) | Runs on the board; sentences over 1,024 frames (11.9 s) fall back to a slow CPU flow | ~0.61 s with startup -- faster than real time |
 | Milk-V Duo S, TPU | Same SoC family and build, not run on the board | not measured |
 
-See `docs/performance.md` for how these numbers were measured.
+See `docs/performance.md` for how these numbers were measured. The ESP32 rows include the
+October 2026 kernel rework; the desktop-CLI CPU rows (Raspberry Pi, desktop, Milk-V Duo
+without the TPU) were measured before it.
 
 ## Known limitations
 
 - **Microcontrollers are too slow for real-time speech.** Even the fastest board measured
-  (ESP32-P4) is ~19x slower than real time. What's still open is listed in
-  `docs/potential-improvements.md`.
-- **Only the released 44.1 kHz voice is shipped and measured.** The library, the desktop CLI
-  and the Milk-V tooling all accept models at a lower sample rate (`weights.bin` carries
-  the rate, `getAudioSampleRate()` reports it after `begin()`), and `research/training/`
-  can train one (`docs/training.md`). No lower-rate voice is shipped yet, and none has been
-  timed on a microcontroller.
+  (ESP32-P4) is ~2.8x slower than real time, ~1.9x with the 16 kHz voice. What's still
+  open is listed in `docs/potential-improvements.md`.
+- **Dual-core on ESP32 needs arduino-audio-tools in the build.** `TileSplitter` only uses
+  the second core when audio-tools' `Task` header is available. In an Arduino sketch,
+  include an audio-tools header (the examples include `AudioTools.h`): arduino-cli doesn't
+  add the library for TinyTTS's own `__has_include` check. Without it synthesis runs on
+  one core only.
+- **The 16 kHz voice is a different speaker.** `ljspeech16k_weights.bin` (`data/`) is
+  fine-tuned on LJSpeech, a female voice, while the default 44.1 kHz voice is the released
+  male one; the library, the desktop CLI and the Milk-V tooling pick the rate up from the
+  weights file (`getAudioSampleRate()` after `begin()`, `docs/training.md`).
 - **Out-of-dictionary words fall back to crude character-level phonemes unless
   `setDictionaryModel()` is called.** The neural GRU fallback (`DictionaryModel`/
   `default_dictionary_model`) gives much better results for proper nouns and unusual words,

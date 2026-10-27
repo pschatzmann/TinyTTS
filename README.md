@@ -11,8 +11,8 @@ inference-runtime dependency**, as an Arduino library. This is a proof of concep
 
 In addition you can build a command line program that you can run on your __desktop or microcomputer__.
 
-**Status:** runs on ESP32-S3/P4 and the Sipeed Tang Nano 20K (far from real time on all of
-them), and faster than real time on a desktop PC, on a Raspberry Pi Zero W with its GPU and
+**Status:** runs on ESP32-S3/P4 and the Sipeed Tang Nano 20K (not real time on any of them:
+the ESP32-P4 is ~2.8x slower than real time, ~1.9x with the 16 kHz voice), and faster than real time on a desktop PC, on a Raspberry Pi Zero W with its GPU and
 on a Milk-V Duo 256M with its TPU. You can also train or fine-tune your own voice, including
 at a lower sample rate. See
 [`docs/limitations.md`](docs/limitations.md) for the details.
@@ -59,7 +59,7 @@ TinyTTS can also run as a small network service: send text with `GET /tts?text=.
 | Document | What's in it |
 |---|---|
 | [`docs/architecture.md`](docs/architecture.md) | Why each of the four model stages is built the way it is, plus a data-flow diagram. |
-| [`docs/requirements.md`](docs/requirements.md) | Board/library requirements -- flash/PSRAM sizing, board settings, the optional SIMD speedup. |
+| [`docs/requirements.md`](docs/requirements.md) | Board/library requirements -- flash/PSRAM sizing, board settings, dual-core and build settings. |
 | [`data/`](data/README.md) | The model data as `.bin` files for loading from LittleFS/FFat/SD (or `tinytts --weights`), incl. the 16 kHz model. |
 | [`docs/model-data.md`](docs/model-data.md) | Model data sizes, how to wire up weights/dictionary buffers, where the data comes from. |
 | [`docs/esp-idf.md`](docs/esp-idf.md) | Building TinyTTS as a plain ESP-IDF component instead of an Arduino library. |
@@ -85,11 +85,11 @@ out of it, in short:
   (weights + slimmed dictionary + neural G2P fallback model, see `docs/model-data.md`) is
   **4.21 MB total**, comfortably within a 16MB-flash module's budget, and real on-hardware
   PSRAM usage after `begin()` was only **~743 KB** -- flash/RAM was never the constraint.
-- **Microcontrollers are too slow to generate audio in real time.** Even after a full
-  optimization pass (INT8 weight quantization, tiled weight caching, SIMD-accelerated dot
-  products), the fastest ESP32 measured (ESP32-P4) is still ~13x slower than real time
-  with the default 44.1 kHz model -- ~8x with a model trained for 16 kHz output (see
-  `docs/training.md`).
+- **Microcontrollers are not fast enough for real time yet, but getting close.** After INT8
+  weight quantization, register-blocked kernels for the decoder's small channel counts,
+  both cores and `-O3` for the hot code (`docs/performance.md`), the fastest ESP32
+  measured (ESP32-P4) is ~2.8x slower than real time with the default 44.1 kHz model --
+  ~1.9x with a model trained for 16 kHz output (see `docs/training.md`).
 - **It runs perfectly well on modern desktop computers and on faster microcomputers** (e.g.
   a Raspberry Pi 4) -- both comfortably close to or faster than real time, on the exact same
   unmodified code.
@@ -104,10 +104,10 @@ Real, flashed-hardware numbers for `speak("Hello world!")`:
 
 | Board | Model | Audio | Total time | Real-time factor |
 |---|---|---:|---:|---:|
-| ESP32-S3 | 44.1 kHz (default) | 1.49 s | ~33.9 s | ~22.8x slower than real time |
-| ESP32-S3 | 16 kHz (trained, see `docs/training.md`) | 1.12 s | ~15.3 s | ~13.7x slower than real time |
-| ESP32-P4 | 44.1 kHz (default) | 1.49 s | ~19.6 s | ~13.2x slower than real time |
-| ESP32-P4 | 16 kHz (trained, see `docs/training.md`) | 1.12 s | ~9.2 s | ~8.2x slower than real time |
+| ESP32-S3 | 44.1 kHz (default) | 1.49 s | ~8.9 s | ~6.0x slower than real time |
+| ESP32-S3 | 16 kHz (trained, see `docs/training.md`) | 1.17 s | ~4.6 s | ~3.9x slower than real time |
+| ESP32-P4 | 44.1 kHz (default) | 1.49 s | ~4.1 s | ~2.8x slower than real time |
+| ESP32-P4 | 16 kHz (trained, see `docs/training.md`) | 1.17 s | ~2.2 s | ~1.9x slower than real time |
 | Sipeed Tang Nano 20K (54MHz soft CPU, FPGA INT8 accelerator) | 44.1 kHz (default) | 1.49 s | ~34 min | ~1,400x slower than real time |
 | Raspberry Pi Zero W (desktop CLI) | 44.1 kHz (default) | 1.49 s | ~15.68 s | ~11.5x slower than real time |
 | Raspberry Pi Zero W (desktop CLI, flow and decoder on the GPU, `--qpu`) | 44.1 kHz (default) | 1.49 s | ~0.58 s (1.0 s with startup) | ~0.39x -- *faster* than real time |
@@ -121,8 +121,13 @@ Real, flashed-hardware numbers for `speak("Hello world!")`:
 The 16 kHz model is a different voice (LJSpeech) with its own speaking rate, hence the shorter
 audio for the same text; compare the real-time factors. Its vocoder has one upsampling stage
 fewer and produces ~2.75x fewer samples per second, which cuts the dominant vocoder stage from
-~29.9 s to ~13.0 s on the ESP32-S3 (~17.5 s to ~7.9 s on the ESP32-P4). The ESP32-P4 numbers
-are from a v3.2 chip (`ChipVariant=postv3`) on Arduino-ESP32 3.3.
+~7.0 s to ~3.4 s on the ESP32-S3 (~3.3 s to ~1.6 s on the ESP32-P4). The ESP32 numbers are from the timing benchmark
+(`examples/timing_benchmark`) on both cores at the Arduino default `-Os`, Arduino-ESP32 3.3;
+the ESP32-P4 is a v3.2 chip (`ChipVariant=postv3`).
+
+The ESP32 rows include the decoder kernel rework of October 2026 (`docs/performance.md`).
+The CPU rows of the desktop CLI (Raspberry Pi, Milk-V Duo without the TPU, desktop) predate
+it, though it changed the same CPU code there.
 
 See `docs/performance.md` for the complete optimization story and per-board/per-stage
 breakdowns, including a real ESP32-S3 hardware measurement of the weight-tile-transpose

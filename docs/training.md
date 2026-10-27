@@ -182,7 +182,10 @@ upsampling layers all change with it (`research/training/audio_config.py`):
 | 8000 | 128 (16 ms) | 8·8·2 | ~178 ms |
 
 The time column is relative cost on the desktop CLI. A microcontroller is much slower in
-absolute terms, but the ratios carry over. 16 kHz roughly halves vocoder time. 8 kHz saves
+absolute terms, and the ratios only roughly carry over: per second of audio, the vocoder
+took ~4.7 s (44.1 kHz) and ~2.9 s (16 kHz) on the ESP32-S3, ~2.2 s and ~1.4 s on the
+ESP32-P4. 16 kHz roughly halves
+vocoder time on the desktop. 8 kHz saves
 little more, because it keeps the same 62.5 frames per second, so the expensive early vocoder
 stages stay identical. 8 kHz only drops the cheapest, last stage.
 

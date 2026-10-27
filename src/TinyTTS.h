@@ -101,14 +101,16 @@ class TinyTTS {
   void setNoiseScale(float noise_scale) { noise_scale_ = noise_scale; }
   void setLengthScale(float length_scale) { length_scale_ = length_scale; }
 
-  /// How many participants (calling thread + workers) the decoder's hot
-  /// conv1d()/convTranspose1d() loops split across -- see
+  /// How many participants (calling thread + workers) conv1d(),
+  /// convTranspose1d() and the attention split their work across -- see
   /// ops::setNumWorkers()'s doc (Ops.h) for the full explanation, most
   /// importantly: this must be called before the first speak()/synthesize()
   /// call, since the underlying worker pool is created lazily on first use
   /// and persists for the process/device lifetime -- calling this after
   /// synthesis has already started has no effect. No-op on a build without
-  /// arduino-audio-tools' Task support available (single-core fallback).
+  /// arduino-audio-tools' Task support available (single-core fallback) --
+  /// in an Arduino sketch, include an audio-tools header (e.g.
+  /// AudioTools.h) for the library to be part of the build at all.
   void setNumWorkers(int n) { ops::setNumWorkers(n); }
 
   /// Decoder conv1d()'s activation precision -- kFloat32 (default, matches

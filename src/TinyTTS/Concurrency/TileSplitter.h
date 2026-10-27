@@ -53,17 +53,15 @@ namespace tinytts {
  * TINYTTS_HAVE_TASK isn't defined (or num_workers <= 1), so callers don't
  * need their own #ifdef at the call site.
  *
- * `fn(tile0, tile1, participant)` must only touch state private to
+ * `fn(tile0, tile1, participant)` must only write state private to
  * `participant` (0..N-1, N = however many participants this call actually
- * used -- see run()) -- conv1d()'s per-tile weight-decode scratch buffer
- * (`wtile`) is exactly the kind of state that must NOT be shared between
- * participants: give each one its own local copy. See Ops.h's
- * conv1d()/convTranspose1d() for the two real call sites and why
- * convTranspose1d() additionally needs each participant to accumulate into
- * its own private output buffer, indexed by `participant` (its inner loop
- * scatters read-modify-write additions into the shared output, unlike
- * conv1d()'s disjoint per-output-channel writes) rather than writing into a
- * shared `y` directly.
+ * used -- see run()) -- conv1d()'s per-tile weight-decode scratch buffers
+ * are exactly the kind of state that must NOT be shared between
+ * participants: give each one its own local copy. The "tiles" don't have to
+ * be channel tiles: Ops.h's conv1d()/convTranspose1d() and Attention.h
+ * also call run(n, ...) with n = numWorkers() and map each index to a range
+ * of timesteps or rows, each participant writing its own rows of the
+ * output.
  *
  * One instance is meant to be reused for the process/device lifetime (e.g.
  * a function-local `static TileSplitter`, same pattern as Ops.h's existing
@@ -130,10 +128,9 @@ class TileSplitter {
   /// How many participants a run(num_tiles, ...) call would actually use --
   /// min(numWorkers(), num_tiles), never more, since a participant with no
   /// tiles to work on is pointless. Callers that need to size a
-  /// per-participant resource up front (e.g. convTranspose1d()'s private
-  /// accumulators, one per participant) should use this rather than
-  /// numWorkers() directly, so their sizing can never disagree with what
-  /// run() itself actually does.
+  /// per-participant resource up front (e.g. one private accumulator per
+  /// participant) should use this rather than numWorkers() directly, so
+  /// their sizing can never disagree with what run() itself actually does.
   int participantsFor(int num_tiles) const {
     int n = numWorkers();
     return (n > 1 && num_tiles < n) ? num_tiles : n;
@@ -175,7 +172,8 @@ class TileSplitter {
         // Watchdog on ESP32 (looks like an unrelated intermittent crash)
         // -- delay(1) yields each iteration instead. Not a mutex/SpinLock:
         // this is a one-shot job handoff, not mutual exclusion over
-        // shared state.
+        // shared state. (Blocking on FreeRTOS semaphores instead was tried:
+        // measured ~2.5% slower overall on the ESP32-S3.)
         while (!workers_[w]->job_done.load(std::memory_order_acquire)) delay(1);
       }
       return;
@@ -196,8 +194,21 @@ class TileSplitter {
     int participant = 0;
     bool started = false;
 
-    WorkerSlot(int stackSizeWords, int priority, int core) : task("tinytts_tile", stackSizeWords, priority, core) {}
+    WorkerSlot(int stackSizeWords, int priority, int core)
+        : task("tinytts_tile", stackDepth(stackSizeWords), priority, core) {}
   };
+
+  // audio_tools::Task hands the depth straight to FreeRTOS, which on ESP32
+  // takes it in bytes, not words: the 4096 "words" used to give the worker
+  // a 4 KB stack instead of 16 KB, and conv1d()'s unrolled float kernel
+  // overflowed it (a "Cache error" panic on the ESP32-S3).
+  static int stackDepth(int words) {
+#ifdef ESP32
+    return words * 4;
+#else
+    return words;
+#endif
+  }
 
   static void workerLoop(WorkerSlot& slot) {
     if (!slot.job_ready.load(std::memory_order_acquire)) {
